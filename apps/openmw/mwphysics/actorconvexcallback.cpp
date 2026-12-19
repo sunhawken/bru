@@ -26,6 +26,19 @@ namespace MWPhysics
         };
     }
 
+    bool ActorConvexCallback::needsCollision(btBroadphaseProxy* proxy0) const
+    {
+        // Ragdolls respond to the actor in Bullet, but must not become character
+        // movement/ground obstacles. Dynamic props also carry the World bit.
+        if (proxy0->m_collisionFilterGroup == CollisionType_Dynamic)
+            return false;
+        if (mMe && mMe->getBroadphaseHandle()
+            && !(mMe->getBroadphaseHandle()->m_collisionFilterMask & CollisionType_Actor)
+            && (proxy0->m_collisionFilterGroup & CollisionType_Dynamic) != 0)
+            return false;
+        return ClosestConvexResultCallback::needsCollision(proxy0);
+    }
+
     btScalar ActorConvexCallback::addSingleResult(
         btCollisionWorld::LocalConvexResult& convexResult, bool normalInWorldSpace)
     {
@@ -77,7 +90,8 @@ namespace MWPhysics
             if (!projectileHolder->isActive())
                 return 1;
             if (projectileHolder->isValidTarget(mMe))
-                projectileHolder->hit(mMe, convexResult.m_hitPointLocal, convexResult.m_hitNormalLocal);
+                projectileHolder->hit(
+                    mMe, convexResult.m_hitPointLocal, convexResult.m_hitNormalLocal, ProjectileHitType::World);
             return 1;
         }
 

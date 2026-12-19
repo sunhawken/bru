@@ -1,43 +1,26 @@
-Morrowind with the melee combat of Dark Messiah of Might and Magic, built on OpenMW 0.51.0.
-You need your own copies of Morrowind and Dark Messiah of Might and Magic.
+Brutal Morrowind **0.5.2** includes the following changes since **0.5.1**.
 
-This is an alpha release: the combat works, the game balance is not tuned yet.
+## Creature physics and performance
 
-## Added in 0.2.0
+- Fixed Bonelords coming apart or staying upright after death. Improved joint placement on rigid creatures and the way quadrupeds fold their legs.
+- Walking nudges NPC and creature corpses according to their mass. Kicks and slides retain their own strength.
+- Improved how overlapping bodies separate and settle in piles. Resting bodies skip redundant movement and mesh updates.
+- Limited the push out of walls and floors that could send large creatures such as bull netches flying.
 
-* The Dark Messiah importer supports GCF installations and already extracted `mm/` folders.
-  All import steps accept VPK archives with any name ending in `_dir.vpk`; Steam depot names are
-  no longer required. You can select the installation folder directly in the launcher.
-* Dark Messiah footsteps, jump and landing sounds for the player and NPCs. Footsteps follow the
-  animation and use the surface underfoot; NPC footsteps also take their footwear into account.
-* **Kick always triggers ragdoll** in **Scripts → Brutal Morrowind**. Ordinary kicks knock NPCs
-  and supported creatures into ragdoll without spending adrenaline. Normal kick damage, stamina
-  cost and pushback are kept. This option is off by default and requires Kick and Ragdoll.
+## NPC combat
 
-## Fixed in 0.2.0
+- When one opponent starts a kick, nearby fighters can keep attacking or bash with a shield. Flanking NPCs no longer dodge in unison when the player aims elsewhere.
+- NPCs track the player during a melee block. Warhammers and battleaxes now follow the same two-handed grip constraints as greatswords.
+- During shield bashes and block attacks, the moving shield can intercept melee strikes. Hits to an exposed body part now get through.
 
-* Shield blocking: smoother raising and lowering, corrected hit-reaction timing and return to
-  guard, and the same weapon-contact sounds heard when blocking in Dark Messiah. Rapid repeated
-  hits no longer leave competing reactions playing at once.
-* Blocked unarmed creature attacks produce shield sparks when the shield material and effects
-  settings allow them.
-* NPC shields stay upright. NPCs interrupted while drawing a weapon keep it visible in hand.
-* First-person legs play their full movement cycle at the right speed when no weapon is drawn.
-* The launcher detects an outdated Dark Messiah import and offers to rebuild it. A successful
-  update removes the old import while keeping folders from newer versions.
-* Restarting an import immediately after cancelling it works without the cancelled run's
-  delayed stop timer interrupting the new import.
+## Water
 
-After updating from 0.1.1, the launcher will ask you to import Dark Messiah again for the new
-sounds and corrected animations. Choose **Import and play** when prompted.
+- With physical projectiles enabled, players and NPCs can fire arrows, bolts and thrown weapons underwater. Water slows projectiles and reduces impact damage. NPCs account for drag when aiming underwater.
+- Ordinary spent missiles can sink and be recovered. Enchanted missiles are consumed when they lose momentum underwater.
+- Recognizable wooden objects such as wooden cups and bowls can float. Metal equipment sinks.
 
-## Downloads
+## Updating
 
-* **Linux** (Debian 13, Ubuntu 24.04 or newer, x86-64): `BrutalMorrowind-0.2.0-Linux-64Bit.tar.gz`.
-  Unpack it anywhere and run `brutalmorrowind-launcher`.
-* **Windows** (Windows 10 or newer, 64-bit): `BrutalMorrowind-0.2.0-Windows-x64.exe`. Run the installer.
+Replace the Linux package, run the Windows installer, or drag the updated macOS app (experimental, Apple Silicon, macOS 15 or newer) to Applications.
 
-On the first run the launcher imports Dark Messiah's animations, sounds and textures from your copy
-of the game; this takes about half a minute.
-
-See the README in the repository for requirements, the first run and the FAQ.
+Dark Messiah import recipe **51** is unchanged. Updating from **0.5.1** requires **no reimport**. Existing saves and settings carry over. Some creature corpses may settle into a different pose on first load. Keep a separate save if you plan to return to 0.5.1.

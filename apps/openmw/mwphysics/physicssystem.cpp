@@ -1,18 +1,27 @@
 #include "physicssystem.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <optional>
 #include <memory>
 #include <vector>
 
+#include <osg/ComputeBoundsVisitor>
+#include <osg/Geode>
+#include <osg/Geometry>
 #include <osg/Group>
 #include <osg/Stats>
 #include <osg/Timer>
+#include <osg/Transform>
 
 #include <BulletCollision/BroadphaseCollision/btDbvtBroadphase.h>
+#include <BulletCollision/BroadphaseCollision/btCollisionAlgorithm.h>
 #include <BulletCollision/CollisionDispatch/btCollisionObject.h>
+#include <BulletCollision/CollisionDispatch/btCollisionDispatcher.h>
 #include <BulletCollision/CollisionDispatch/btCollisionWorld.h>
 #include <BulletCollision/CollisionDispatch/btDefaultCollisionConfiguration.h>
+#include <BulletCollision/CollisionShapes/btBoxShape.h>
 #include <BulletCollision/CollisionShapes/btConeShape.h>
 #include <BulletCollision/CollisionShapes/btConvexHullShape.h>
 #include <BulletCollision/CollisionShapes/btSphereShape.h>
@@ -24,9 +33,14 @@
 #include <LinearMath/btVector3.h>
 
 #include <components/debug/debuglog.hpp>
+#include <components/esm3/loadarmo.hpp>
 #include <components/esm3/loadgmst.hpp>
+#include <components/esm3/loadligh.hpp>
+#include <components/esm3/loadweap.hpp>
 #include <components/esm3/loadmgef.hpp>
+#include <components/misc/constants.hpp>
 #include <components/misc/convert.hpp>
+#include <components/misc/mathutil.hpp>
 #include <components/misc/rng.hpp>
 #include <components/misc/resourcehelpers.hpp>
 #include <components/misc/strings/conversion.hpp>
@@ -34,25 +48,35 @@
 #include <components/resource/bulletshape.hpp>
 #include <components/esm3/releasedequipmentstate.hpp>
 #include <components/resource/resourcesystem.hpp>
+#include <components/sceneutil/morphgeometry.hpp>
 #include <components/sceneutil/positionattitudetransform.hpp>
+#include <components/sceneutil/riggeometry.hpp>
 #include <components/settings/values.hpp>
 
 #include "../mwbase/environment.hpp"
+#include "../mwbase/soundmanager.hpp"
+#include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
 
 #include "../mwbase/luamanager.hpp"
 #include "../mwmechanics/actorutil.hpp"
+#include "../mwmechanics/brutalstamina.hpp"
 #include "../mwmechanics/creaturestats.hpp"
+#include "../mwmechanics/npcstats.hpp"
 #include "../mwmechanics/character.hpp"
 #include "../mwmechanics/damagesourcetype.hpp"
 #include "../mwbase/mechanicsmanager.hpp"
 #include "../mwmechanics/movement.hpp"
 
 #include "../mwworld/cellstore.hpp"
+#include "../mwworld/datetimemanager.hpp"
 #include "../mwworld/esmstore.hpp"
+#include "../mwworld/inventorystore.hpp"
 #include "../mwworld/player.hpp"
 
 #include "../mwrender/bulletdebugdraw.hpp"
+#include "../mwrender/camera.hpp"
+#include "../mwrender/npcanimation.hpp"
 
 #include "../mwworld/class.hpp"
 
@@ -62,6 +86,7 @@
 #include <components/esm3/loadcrea.hpp>
 #include "../mwrender/animation.hpp"
 #include "collisiontype.hpp"
+#include "constants.hpp"
 
 #include "closestnotmerayresultcallback.hpp"
 #include "contacttestresultcallback.hpp"
@@ -74,6 +99,72 @@
 
 namespace
 {
+    void ragdollContact(btBroadphasePair& pair, btCollisionDispatcher& dispatcher, const btDispatcherInfo& info)
+    {
+        btCollisionDispatcher::defaultNearCallback(pair, dispatcher, info);
+        const int a = pair.m_pProxy0->m_collisionFilterGroup;
+        const int b = pair.m_pProxy1->m_collisionFilterGroup;
+        const bool actorContact = (a == MWPhysics::CollisionType_Dynamic && b == MWPhysics::CollisionType_Actor)
+            || (b == MWPhysics::CollisionType_Dynamic && a == MWPhysics::CollisionType_Actor);
+        bool differentRagdolls = false;
+        if (a == MWPhysics::CollisionType_Dynamic && b == MWPhysics::CollisionType_Dynamic)
+        {
+            const auto* bodyA = static_cast<const btCollisionObject*>(pair.m_pProxy0->m_clientObject);
+            const auto* bodyB = static_cast<const btCollisionObject*>(pair.m_pProxy1->m_clientObject);
+            const auto* holderA = static_cast<const MWPhysics::PtrHolder*>(bodyA->getUserPointer());
+            const auto* holderB = static_cast<const MWPhysics::PtrHolder*>(bodyB->getUserPointer());
+            // Loose props also carry the World bit; exact Dynamic groups here
+            // belong to ragdoll parts. Preserve each corpse's own self contacts.
+            differentRagdolls = holderA && holderB && holderA->getPtr() != holderB->getPtr();
+        }
+        const auto scenery = [](int group) {
+            return !(group & MWPhysics::CollisionType_Dynamic)
+                && (group & (MWPhysics::CollisionType_World | MWPhysics::CollisionType_HeightMap
+                    | MWPhysics::CollisionType_Door));
+        };
+        const bool sceneryContact = (a == MWPhysics::CollisionType_Dynamic && scenery(b))
+            || (b == MWPhysics::CollisionType_Dynamic && scenery(a));
+        if (!pair.m_algorithm || (!actorContact && !differentRagdolls && !sceneryContact))
+            return;
+        if (sceneryContact)
+        {
+            const auto* part = a == MWPhysics::CollisionType_Dynamic ? pair.m_pProxy0 : pair.m_pProxy1;
+            if (!static_cast<const btCollisionObject*>(part->m_clientObject)->isActive())
+                return;
+        }
+        btManifoldArray manifolds;
+        pair.m_algorithm->getAllContactManifolds(manifolds);
+        for (int m = 0; m < manifolds.size(); ++m)
+            for (int i = 0; i < manifolds[m]->getNumContacts(); ++i)
+            {
+                auto& point = manifolds[m]->getContactPoint(i);
+                if (sceneryContact)
+                {
+                    // A large hull spawned inside scenery can gain thousands
+                    // of units/s from penetration alone at 240 Hz. Bound only
+                    // the correction speed, preserving impact and gravity.
+                    point.m_contactPointFlags |= BT_CONTACT_FLAG_HAS_CONTACT_ERP;
+                    point.m_contactERP = MWPhysics::ragdollSceneryErp(-point.getDistance(), info.m_timeStep);
+                    continue;
+                }
+                // Character hulls move in discrete steps. Do not turn their
+                // overlap into an unbounded depenetration launch. The solver
+                // still stops incoming ragdolls; walking uses bounded foot nudges.
+                point.m_contactPointFlags |= BT_CONTACT_FLAG_HAS_CONTACT_ERP;
+                const btScalar depth = -point.getDistance();
+                point.m_contactERP = actorContact || depth > btScalar(1) ? btScalar(0) : btScalar(0.08);
+                if (differentRagdolls)
+                {
+                    // Deep overlaps are separated as complete joint islands by
+                    // the scheduler, without injecting joint/launch velocity.
+                    // A small compliance regularizes two articulated chains;
+                    // hard normal support still carries the carcass's weight.
+                    point.m_contactPointFlags |= BT_CONTACT_FLAG_HAS_CONTACT_CFM;
+                    point.m_contactCFM = btScalar(0.001);
+                }
+            }
+    }
+
     void handleJump(const MWWorld::Ptr& ptr)
     {
         if (!ptr.getClass().isActor())
@@ -89,8 +180,35 @@ namespace
         }
 
         // Decrease fatigue
-        if (!isPlayer || (!Settings::game().mBrutalStamina
-                && !MWBase::Environment::get().getWorld()->getGodModeState()))
+        const auto& game = Settings::game();
+        const bool godMode = isPlayer && MWBase::Environment::get().getWorld()->getGodModeState();
+        const int jumpMode = (!isPlayer || !game.mBrutalEnabled || !game.mBrutalStamina)
+            ? 2
+            : game.mBrutalStaminaJump.get();
+        if (!godMode && jumpMode == 1)
+        {
+            auto& stats = ptr.getClass().getCreatureStats(ptr);
+            const double now = MWBase::Environment::get().getWorld()->getTimeManager()->getSimulationTime();
+            // Async physics can still report grounded on the frame immediately after takeoff
+            // when jump input is held; charge Dark Messiah jump stamina once per takeoff.
+            if (now - stats.mBrutalStamina.mLastJumpAt > 0.08)
+            {
+                stats.mBrutalStamina.mLastJumpAt = now;
+                MWMechanics::DynamicStat<float> fatigue = stats.getFatigue();
+                const float normalizedEncumbrance = std::clamp(ptr.getClass().getNormalizedEncumbrance(ptr), 0.f, 1.f);
+                const float acrobatics = ptr.getClass().getSkill(ptr, ESM::Skill::Acrobatics);
+                const float cost = std::max(0.f, fatigue.getBase())
+                    * MWMechanics::BrutalStamina::jumpFraction(acrobatics, normalizedEncumbrance);
+                if (fatigue.getCurrent() > 0.f)
+                {
+                    fatigue.setCurrent(std::max(0.f, fatigue.getCurrent() - cost));
+                    stats.setFatigue(fatigue);
+                }
+            }
+            stats.mBrutalStamina.mRecoveryUntil
+                = std::max(stats.mBrutalStamina.mRecoveryUntil, now + MWMechanics::BrutalStamina::RecoveryDelay);
+        }
+        else if (!godMode && jumpMode == 2)
         {
             const MWWorld::Store<ESM::GameSetting>& gmst
                 = MWBase::Environment::get().getESMStore()->get<ESM::GameSetting>();
@@ -126,6 +244,7 @@ namespace MWPhysics
 
         mCollisionConfiguration = std::make_unique<btDefaultCollisionConfiguration>();
         mDispatcher = std::make_unique<btCollisionDispatcher>(mCollisionConfiguration.get());
+        mDispatcher->setNearCallback(ragdollContact);
         mBroadphase = std::make_unique<btDbvtBroadphase>();
 
         mDynamicsSolver = std::make_unique<btSequentialImpulseConstraintSolver>();
@@ -264,7 +383,14 @@ namespace MWPhysics
             {
                 const Actor* actor = getActor(target);
                 if (actor)
+                {
                     targetCollisionObjects.push_back(actor->getCollisionObject());
+                    if (const auto ragdoll = mRagdolls.find(target.mRef); ragdoll != mRagdolls.end())
+                    {
+                        const auto& bodies = ragdoll->second->getCollisionBodies();
+                        targetCollisionObjects.insert(targetCollisionObjects.end(), bodies.begin(), bodies.end());
+                    }
+                }
             }
         }
 
@@ -280,6 +406,7 @@ namespace MWPhysics
         {
             result.mHitPos = Misc::Convert::toOsg(resultCallback.m_hitPointWorld);
             result.mHitNormal = Misc::Convert::toOsg(resultCallback.m_hitNormalWorld);
+            result.mCollisionGroup = resultCallback.m_collisionObject->getBroadphaseHandle()->m_collisionFilterGroup;
             if (PtrHolder* ptrHolder = static_cast<PtrHolder*>(resultCallback.m_collisionObject->getUserPointer()))
                 result.mHitObject = ptrHolder->getPtr();
         }
@@ -461,6 +588,17 @@ namespace MWPhysics
                 break;
             case Resource::VisualCollisionType::Default:
                 collisionType = CollisionType_VisualOnly;
+                if (ptr.getType() == ESM::REC_STAT)
+                {
+                    // Bloodmoon fur rugs and practice mats use NCO instead of NCC;
+                    // classify them with CameraOnly rugs so dynamic items rest on them
+                    // without introducing actor movement snagging.
+                    const std::string_view path = animationMesh.value();
+                    if (path.find("rug") != std::string_view::npos
+                        || path.find("carpet") != std::string_view::npos
+                        || path.find("practice_mat") != std::string_view::npos)
+                        collisionType = CollisionType_CameraOnly;
+                }
                 break;
             case Resource::VisualCollisionType::Camera:
                 collisionType = CollisionType_CameraOnly;
@@ -477,6 +615,24 @@ namespace MWPhysics
     void PhysicsSystem::remove(const MWWorld::Ptr& ptr)
     {
         stopNpcRagdoll(ptr);
+        for (auto it = mRagdollFootCooldowns.begin(); it != mRagdollFootCooldowns.end(); )
+        {
+            if (it->first.actor == ptr.mRef || it->first.ragdoll == ptr.mRef)
+                it = mRagdollFootCooldowns.erase(it);
+            else
+                ++it;
+        }
+        if (ptr == mHeldObject)
+        {
+            mHeldObject = {};
+            mHeldFragment = 0;
+        }
+        for (auto& [ref, source] : mSuperKickSources)
+            if (source.attacker == ptr) source.attacker = {};
+        for (auto& [ref, watch] : mKickWatches)
+            if (watch.attacker == ptr) watch.attacker = {};
+        for (auto& [ref, push] : mPushRagdolls)
+            if (push.attacker == ptr) push.attacker = {};
         mKickWatches.erase(ptr.mRef);
         mRagdollAnimation.erase(ptr.mRef);
         if (auto foundObject = mObjects.find(ptr.mRef); foundObject != mObjects.end())
@@ -500,8 +656,17 @@ namespace MWPhysics
 
     void PhysicsSystem::updatePtr(const MWWorld::Ptr& old, const MWWorld::Ptr& updated)
     {
+        if (old == mHeldObject)
+            mHeldObject = updated;
         if (old.mRef != updated.mRef)
         {
+            for (auto it = mRagdollFootCooldowns.begin(); it != mRagdollFootCooldowns.end(); )
+            {
+                if (it->first.actor == old.mRef || it->first.ragdoll == old.mRef)
+                    it = mRagdollFootCooldowns.erase(it);
+                else
+                    ++it;
+            }
             if (auto source = mSuperKickSources.extract(old.mRef); !source.empty())
             { source.key() = updated.mRef; mSuperKickSources.insert(std::move(source)); }
             if (auto victim = mSuperKickVictims.extract(old.mRef); !victim.empty())
@@ -509,6 +674,10 @@ namespace MWPhysics
         }
         for (auto& [ref, source] : mSuperKickSources)
             if (source.attacker == old) source.attacker = updated;
+        for (auto& [ref, watch] : mKickWatches)
+            if (watch.attacker == old) watch.attacker = updated;
+        for (auto& [ref, push] : mPushRagdolls)
+            if (push.attacker == old) push.attacker = updated;
         if (old.mRef != updated.mRef)
             if (auto sample = mRagdollAnimation.extract(old.mRef); !sample.empty())
             { sample.key() = updated.mRef; mRagdollAnimation.insert(std::move(sample)); }
@@ -656,15 +825,15 @@ namespace MWPhysics
     }
 
     int PhysicsSystem::addProjectile(
-        const MWWorld::Ptr& caster, const osg::Vec3f& position, VFS::Path::NormalizedView mesh, bool computeRadius)
+        const MWWorld::Ptr& caster, const osg::Vec3f& position, VFS::Path::NormalizedView mesh, bool magic)
     {
         osg::ref_ptr<Resource::BulletShapeInstance> shapeInstance = mShapeManager->getInstance(mesh);
         assert(shapeInstance);
-        float radius = computeRadius ? shapeInstance->mCollisionBox.mExtents.length() / 2.f : 1.f;
+        float radius = magic ? shapeInstance->mCollisionBox.mExtents.length() / 2.f : 1.f;
 
         mProjectileId++;
 
-        auto projectile = std::make_shared<Projectile>(caster, position, radius, mTaskScheduler.get(), this);
+        auto projectile = std::make_shared<Projectile>(caster, position, radius, magic, mTaskScheduler.get(), this);
         mProjectiles.emplace(mProjectileId, std::move(projectile));
 
         return mProjectileId;
@@ -772,7 +941,8 @@ namespace MWPhysics
 
         for (const auto& [id, projectile] : mProjectiles)
         {
-            simulations.emplace_back(ProjectileSimulation{ projectile, ProjectileFrameData{ *projectile } });
+            simulations.emplace_back(ProjectileSimulation{
+                projectile, ProjectileFrameData{ *projectile, projectile->isMagic() ? nullptr : mProjectileShields } });
         }
     }
 
@@ -814,20 +984,62 @@ namespace MWPhysics
         }
     }
 
-    void PhysicsSystem::applyObjectImpulse(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass)
+    namespace
+    {
+        osg::BoundingBox computeChildLocalBounds(const osg::Node* baseNode);
+        std::vector<osg::Vec3f> collectObjectVertices(const osg::Node* baseNode);
+    }
+
+    float PhysicsSystem::getDynamicMass(const MWWorld::ConstPtr& ptr) const
+    {
+        if (const auto found = mObjects.find(ptr.mRef); found != mObjects.end() && found->second->isDynamic())
+            return found->second->getDynamicMass();
+        return 0.f;
+    }
+
+    void PhysicsSystem::applyObjectImpulse(const MWWorld::Ptr& ptr, const osg::Vec3f& impulse, float mass,
+        const std::optional<osg::Vec3f>& contactOrigin)
     {
         if (!Settings::game().mBrutalDynamicProps) return;
         auto found = mObjects.find(ptr.mRef);
-        if (found == mObjects.end())
+        const bool existed = found != mObjects.end();
+        const auto* baseNode = ptr.getRefData().getBaseNode();
+        const bool holdable = baseNode && canHoldObject(ptr);
+        std::vector<osg::Vec3f> vertices;
+        if (holdable && (found == mObjects.end() || !found->second->isDynamic()))
+            vertices = collectObjectVertices(baseNode);
+        if (!existed && baseNode)
         {
             // Stock inventory items are rendered without a physics object.
             // Create their model collision shape only when explicitly promoted.
-            addObject(ptr, ptr.getClass().getCorrectedModel(ptr), ptr.getRefData().getBaseNode()->getAttitude());
+            addObject(ptr, ptr.getClass().getCorrectedModel(ptr), baseNode->getAttitude());
             found = mObjects.find(ptr.mRef);
+        }
+        if ((found == mObjects.end() || found->second->isAnimated() || !found->second->isSolid())
+            && !existed && holdable)
+        {
+            if (found != mObjects.end())
+                remove(ptr);
+            const osg::BoundingBox bb = computeChildLocalBounds(baseNode);
+            if (bb.valid())
+            {
+                auto hull = std::make_unique<btConvexHullShape>();
+                for (unsigned c = 0; c < 8; ++c)
+                    hull->addPoint(Misc::Convert::toBullet(bb.corner(c)), false);
+                hull->setMargin(.05f);
+                hull->recalcLocalAabb();
+                auto shape = osg::ref_ptr<Resource::BulletShape>(new Resource::BulletShape);
+                shape->mCollisionShape.reset(hull.release());
+                shape->mVisualCollisionType = Resource::VisualCollisionType::Default;
+                auto instance = Resource::makeInstance(shape);
+                auto object = std::make_shared<Object>(
+                    ptr, instance, baseNode->getAttitude(), CollisionType_World, mTaskScheduler.get());
+                found = mObjects.emplace(ptr.mRef, std::move(object)).first;
+            }
         }
         if (found == mObjects.end() || found->second->isAnimated() || !found->second->isSolid())
             throw std::runtime_error("Dynamic prop requires a solid, non-animated collision shape");
-        mTaskScheduler->applyObjectImpulse(found->second, impulse, mass);
+        mTaskScheduler->applyObjectImpulse(found->second, impulse, mass, contactOrigin, vertices);
     }
 
     void PhysicsSystem::addReleasedEquipment(const MWWorld::Ptr& ptr)
@@ -870,9 +1082,11 @@ namespace MWPhysics
     {
         const auto object = mObjects.find(item.mRef);
         const auto ragdoll = mRagdolls.find(actor.mRef);
-        if (object == mObjects.end() || ragdoll == mRagdolls.end())
+        if (object == mObjects.end() || (ragdoll == mRagdolls.end() && !getActor(actor)))
             throw std::runtime_error("Released equipment or owner body is missing");
-        mTaskScheduler->setReleasedObjectMotion(object->second, linear, angular, ragdoll->second->getEquipmentGripBodies());
+        const auto grips = ragdoll == mRagdolls.end() ? std::vector<btRigidBody*>{}
+                                                    : ragdoll->second->getEquipmentGripBodies();
+        mTaskScheduler->setReleasedObjectMotion(object->second, linear, angular, grips);
     }
 
     bool PhysicsSystem::getRagdollEquipmentFrame(const MWWorld::Ptr& actor, bool left,
@@ -896,19 +1110,30 @@ namespace MWPhysics
         // one scheduler lock; cell moves below may replace/remove references.
         const auto updates = mTaskScheduler->readDynamicObjectTransforms();
         auto world = MWBase::Environment::get().getWorld();
+        const bool propsDisabled = !(Settings::game().mBrutalDynamicProps || Settings::game().mBrutalObjectGrab);
         for (const auto& update : updates)
-            if (update.ptr.isInCell() && update.ptr.getRefData().getBaseNode())
-                world->syncDynamicObject(update.ptr, Misc::Convert::toOsg(update.authoritative.getOrigin()),
-                    Misc::Convert::toOsg(update.authoritative.getRotation()),
-                    Misc::Convert::toOsg(update.rendered.getOrigin()),
-                    Misc::Convert::toOsg(update.rendered.getRotation()), update.authoritativeChanged);
-        mTaskScheduler->disableDynamicObjects(!Settings::game().mBrutalDynamicProps,
-            !Settings::game().mBrutalEquipmentPhysics);
+        {
+            if (!update.ptr.isInCell() || !update.ptr.getRefData().getBaseNode())
+                continue;
+            // A bounced missile only needs a body during its fall. Let the final
+            // transform become a regular inventory item's pickable world pose.
+            const bool retire = update.missile && (update.settled || propsDisabled);
+            if (retire)
+                remove(update.ptr);
+            const auto& rendered = retire ? update.authoritative : update.rendered;
+            world->syncDynamicObject(update.ptr, Misc::Convert::toOsg(update.authoritative.getOrigin()),
+                Misc::Convert::toOsg(update.authoritative.getRotation()), Misc::Convert::toOsg(rendered.getOrigin()),
+                Misc::Convert::toOsg(rendered.getRotation()), update.authoritativeChanged);
+        }
+        mTaskScheduler->disableDynamicObjects(propsDisabled, !Settings::game().mBrutalEquipmentPhysics);
     }
 
     void PhysicsSystem::createNpcRagdoll(const MWWorld::Ptr& ptr,
-        const std::map<std::string, osg::Matrixf, std::less<>>& bones, const osg::Vec3f& kick)
+        const std::map<std::string, osg::Matrixf, std::less<>>& bones, const osg::Vec3f& kick,
+        const std::optional<osg::Vec3f>& contact, RagdollSpawn spawn)
     {
+        const bool fromSave = spawn != RagdollSpawn::Death;
+        const bool skipSanitize = spawn == RagdollSpawn::SavedPose;
         if (mRagdolls.contains(ptr.mRef))
             throw std::runtime_error("NPC already has a ragdoll");
         Actor* actor = getActor(ptr);
@@ -919,29 +1144,75 @@ namespace MWPhysics
         mTaskScheduler->waitForRagdollStep();
         // NPC death hands off to the ragdoll directly, with or without enhanced
         // drives. Keep the actor's translation continuous in both cases.
-        const osg::Vec3f inherited = actor->getSimulationVelocity();
+        const osg::Vec3f inherited = fromSave ? osg::Vec3f() : actor->getSimulationVelocity();
+        const osg::Vec3f effectiveKick = fromSave ? osg::Vec3f() : kick;
+        const auto effectiveContact = fromSave ? std::nullopt : contact;
         const auto sample = mRagdollAnimation.find(ptr.mRef);
-        const auto motion = Settings::game().mRagdollEnhancement && sample != mRagdollAnimation.end()
+        const auto motion = !fromSave && Settings::game().mRagdollEnhancement && sample != mRagdollAnimation.end()
             ? sample->second.motion : Ragdoll::BoneMotion{};
         const auto* animation = MWBase::Environment::get().getWorld()->getAnimation(ptr);
         Ragdoll::UnsupportedExtremityBones unsupportedBones;
-        const auto surfaceVertices = animation ? animation->getRagdollExtremityVertices(&unsupportedBones)
-                                              : Ragdoll::ExtremityVertices{};
+        // Restored bone poses differ from the unloaded death animation mesh, so skip
+        // sampling animation-pose extremity skin vertices for saved-pose ragdolls.
+        const auto surfaceVertices = (!skipSanitize && animation)
+            ? animation->getRagdollExtremityVertices(&unsupportedBones)
+            : Ragdoll::ExtremityVertices{};
         const auto* rig = findCreatureRig(ptr);
+        const auto* baseNode = ptr.getRefData().getBaseNode();
+        const bool startAsleep = fromSave && !(rig && spawn == RagdollSpawn::RejectedPose);
+        const auto physicalKick = rig && effectiveContact
+            ? effectiveKick * rig->kickScale(baseNode ? baseNode->getScale().x() : 1.f) : effectiveKick;
         auto ragdoll = rig
-            ? std::make_unique<Ragdoll>(ptr, *rig, bones, inherited, kick, mTaskScheduler.get())
-            : std::make_unique<Ragdoll>(
-                ptr, bones, inherited, kick, mTaskScheduler.get(), std::nullopt, motion, surfaceVertices, unsupportedBones);
+            ? std::make_unique<Ragdoll>(ptr, *rig, bones, inherited, physicalKick, mTaskScheduler.get(),
+                effectiveContact, motion, Ragdoll::KickProfile::Chest, skipSanitize, startAsleep)
+            : std::make_unique<Ragdoll>(ptr, bones, inherited, effectiveKick, mTaskScheduler.get(),
+                effectiveContact, motion, surfaceVertices, unsupportedBones,
+                Ragdoll::KickProfile::Chest, skipSanitize);
+        ragdoll->setWater(mWaterEnabled, mWaterHeight);
+        ragdoll->configureEnhancement();
+        // An older rig can leave the replacement pose standing above the
+        // floor. Let gravity settle it without replaying the lethal impact.
+        if (startAsleep)
+            ragdoll->sleep();
         mRagdollAnimation.erase(ptr.mRef);
         actor->setRagdoll(true);
         mRagdolls.emplace(ptr.mRef, std::move(ragdoll));
-        MWBase::Environment::get().getWorld()->releaseNpcRagdollEquipment(ptr);
+        if (!fromSave)
+            MWBase::Environment::get().getWorld()->releaseNpcRagdollEquipment(ptr);
+    }
+
+    bool PhysicsSystem::applyNpcRagdollKick(
+        const MWWorld::Ptr& ptr, const osg::Vec3f& velocity, const osg::Vec3f& point)
+    {
+        const auto found = mRagdolls.find(ptr.mRef);
+        if (found == mRagdolls.end())
+            return false;
+        auto direction = velocity;
+        if (direction.normalize() < 1e-3f)
+            return false;
+        std::size_t part = 0;
+        osg::Vec3f contact = point;
+        if (found->second->findKickPart(point - direction * 20.f, direction, 100.f, -1.f, part, contact) < 0.f)
+            part = 0;
+        return found->second->applyKick(part, velocity, point);
     }
 
     void PhysicsSystem::stopNpcRagdoll(const MWWorld::Ptr& ptr)
     {
+        if (ptr == mHeldObject && (mHeldFragment != 0 || mRagdolls.contains(ptr.mRef)))
+        {
+            mHeldObject = {};
+            mHeldFragment = 0;
+        }
         mSuperKickSources.erase(ptr.mRef);
         mSuperKickVictims.erase(ptr.mRef);
+        for (auto it = mRagdollFootCooldowns.begin(); it != mRagdollFootCooldowns.end(); )
+        {
+            if (it->first.ragdoll == ptr.mRef)
+                it = mRagdollFootCooldowns.erase(it);
+            else
+                ++it;
+        }
         const auto found = mRagdolls.find(ptr.mRef);
         if (found == mRagdolls.end())
             return;
@@ -952,8 +1223,21 @@ namespace MWPhysics
             actor->setRagdoll(false);
             actor->updatePosition();
         }
-        if (auto* animation = MWBase::Environment::get().getWorld()->getAnimation(ptr))
+        const auto world = MWBase::Environment::get().getWorld();
+        auto* animation = world->getAnimation(ptr);
+        if (animation)
             animation->endRagdollPose();
+        if (ptr == MWMechanics::getPlayer() && ptr.getClass().isActor()
+            && !ptr.getClass().getCreatureStats(ptr).isDead())
+        {
+            ptr.getClass().getCreatureStats(ptr).setKnockedDown(false);
+            if (auto* camera = world->getCamera())
+                camera->endPlayerKnockdownView();
+            if (auto* playerAnim = dynamic_cast<MWRender::NpcAnimation*>(animation))
+                playerAnim->restorePlayerDeathView();
+            if (auto* camera = world->getCamera(); camera && animation)
+                camera->processViewChange();
+        }
     }
 
     namespace
@@ -991,21 +1275,59 @@ namespace MWPhysics
         }
     }
 
+    bool PhysicsSystem::tripObstacleBehind(
+        const osg::Vec3f& position, const osg::Vec3f& direction, const osg::Vec3f& half, float units) const
+    {
+        // Furniture, crates, rocks and steps are world statics or loose props; the
+        // terrain, doors and actors are not obstacles. The sweeps start above the
+        // stepper's reach so floor seams and ordinary slopes never count.
+        for (float height : { .24f, .42f, .6f })
+        {
+            const osg::Vec3f from = position + osg::Vec3f(0, 0, 2.f * half.z() * height);
+            const auto hit = castSphere(from, from + direction * (50.f * units), half.x() * .5f, CollisionType_World);
+            // Step edges and stair ramps count; only a near-level surface (a floor) does not.
+            if (hit.mHit && hit.mHitNormal.z() < .95f)
+                return true;
+        }
+        return false;
+    }
+
     bool PhysicsSystem::applyNpcKick(const MWWorld::Ptr& ptr, const osg::Vec3f& kick, const MWWorld::Ptr& attacker, bool continuing,
         bool knockDown, bool slideTrip)
     {
-        return applyNpcKickImpl(ptr, kick, attacker, continuing, knockDown, false, slideTrip);
+        return applyNpcKickImpl(ptr, kick, attacker, continuing, knockDown, false, slideTrip, {}, nullptr);
+    }
+
+    bool PhysicsSystem::applyNpcMeleeLedgePush(
+        const MWWorld::Ptr& ptr, const osg::Vec3f& velocity, const MWWorld::Ptr& attacker)
+    {
+        return applyNpcKickImpl(ptr, velocity, attacker, false, false, false, false, {}, nullptr, true);
     }
 
     bool PhysicsSystem::applyNpcKickImpl(const MWWorld::Ptr& ptr, const osg::Vec3f& kick,
-        const MWWorld::Ptr& attacker, bool continuing, bool knockDown, bool superKick, bool slideTrip)
+        const MWWorld::Ptr& attacker, bool continuing, bool knockDown, bool superKick, bool slideTrip,
+        std::string_view reactionOverride, const osg::Vec3f* impactPointOverride, bool ledgeOnly)
     {
         auto world=MWBase::Environment::get().getWorld();
         auto* actor=getActor(ptr);
         auto* animation=world->getAnimation(ptr);
         const bool isCreature = ptr.getType()==ESM::REC_CREA;
-        if ((ptr.getType()!=ESM::REC_NPC_ && !isCreature) || ptr==MWMechanics::getPlayer() || !actor || !animation
+        const bool isPlayer = ptr==MWMechanics::getPlayer();
+        if ((ptr.getType()!=ESM::REC_NPC_ && !isCreature) || !actor || !animation
             || ptr.getClass().getCreatureStats(ptr).isDead() || animation->isRagdollPose()) return false;
+        if (isPlayer)
+        {
+            const auto& stats = ptr.getClass().getCreatureStats(ptr);
+            if (!Settings::game().mBrutalEnabled || !Settings::game().mBrutalRagdoll
+                || ptr.getClass().getNpcStats(ptr).isWerewolf()
+                || stats.mBrutalClinchActive || !stats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty())
+            {
+                if (!continuing && !superKick && !ledgeOnly && !stats.mBrutalClinchActive
+                    && stats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty())
+                    actor->addExternalVelocity(osg::Vec3f(kick.x(), kick.y(), 0.f));
+                return false;
+            }
+        }
         const auto* rig = findCreatureRig(ptr);
         // A heavy creature answers more slowly; one with no legs, wings or fins cannot be moved at all.
         const auto* record = isCreature ? ptr.get<ESM::Creature>()->mBase : nullptr;
@@ -1033,16 +1355,71 @@ namespace MWPhysics
         bool ledge=Settings::game().mBrutalRagdoll && (fullKnockdown || ((knockDown || actor->getOnGround() || continuing)
             && !world->isSwimming(ptr) && !world->isFlying(ptr)));
         if (isCreature && (!rig || (immobile && !superKick))) ledge=false;
-        if (ledge && !knockDown && castSphere(chest,chest+direction*(60.f*units),half.x()*.8f,mask).mHit) ledge=false;
+        // A kick needs the void behind the target, or something below the shoulders
+        // to trip over: a table, crate, bed, chair, waist-high rock or a stair flight.
+        // Anything reaching the shoulders is a wall and keeps the ordinary push.
+        // For the player, kicks only trigger ragdoll on a real cliff/drop-off behind
+        // them (not furniture trips or ordinary staircases).
+        bool trip=false;
+        const bool checkLedgeOnly = ledgeOnly || (isPlayer && !knockDown);
+        if (ledge && !knockDown)
+        {
+            const osg::Vec3f shoulders=position+osg::Vec3f(0,0,1.6f*half.z());
+            if (castSphere(shoulders,shoulders+direction*(60.f*units),half.x()*.5f,mask).mHit) ledge=false;
+            else
+            {
+                const bool blocked = castSphere(chest,chest+direction*(60.f*units),half.x()*.8f,mask).mHit;
+                if (checkLedgeOnly)
+                    ledge = !blocked;
+                else
+                    trip = blocked || tripObstacleBehind(position,direction,half,units);
+            }
+        }
         const osg::Vec3f side(-direction.y(),direction.x(),0);
         // A knockdown falls on open ground; only a kick needs the void behind the target.
-        if (ledge && !knockDown)
+        if (ledge && !knockDown && !trip)
             for (float lateral : {-0.7f,0.f,0.7f})
             {
                 const auto p=position+direction*(60.f*units)+side*(half.x()*lateral);
                 const auto support=castRay(p+osg::Vec3f(0,0,8),p-osg::Vec3f(0,0,40.f*units),mask);
                 if (support.mHit && support.mHitNormal.z()>.5f) { ledge=false; break; }
             }
+        if (ledge && checkLedgeOnly)
+            for (float lateral : {-0.7f, 0.f, 0.7f})
+            {
+                // A lower distant endpoint can be a staircase or a ramp. Follow
+                // walkable support down instead of treating its total descent as
+                // one drop. A real ledge loses support within a single probe.
+                float height = position.z();
+                bool followsFloor = true;
+                for (int step = 1; step <= 6; ++step)
+                {
+                    auto p = position + direction * (10.f * step * units) + side * (half.x() * lateral);
+                    p.z() = height;
+                    const auto support = castRay(p + osg::Vec3f(0, 0, 8), p - osg::Vec3f(0, 0, 40.f * units), mask);
+                    if (!support.mHit || support.mHitNormal.z() <= .5f)
+                    {
+                        followsFloor = false;
+                        break;
+                    }
+                    height = support.mHitPos.z();
+                }
+                if (followsFloor) { ledge = false; break; }
+            }
+        auto* playerAnimation = isPlayer ? dynamic_cast<MWRender::NpcAnimation*>(animation) : nullptr;
+        const bool hadPlayerView = playerAnimation && playerAnimation->hasPlayerDeathView();
+        if (ledge && isPlayer)
+        {
+            if (!playerAnimation)
+                ledge = false;
+            else
+            {
+                MWBase::Environment::get().getMechanicsManager()->cancelPlayerAttackForKick();
+                if (!mHeldObject.isEmpty())
+                    world->forceDropHeldObject();
+                playerAnimation->preparePlayerDeathPose();
+            }
+        }
         Ragdoll::BoneMatrices bones;
         if (ledge && rig)
         {
@@ -1051,15 +1428,25 @@ namespace MWPhysics
         }
         else if (ledge) for (const auto& name:Ragdoll::getRequiredBones())
         { auto bone=animation->getBoneWorldMatrix(name); if (!bone) {ledge=false;break;} bones.emplace(name,*bone); }
+        if (!ledge && isPlayer && playerAnimation && !hadPlayerView && playerAnimation->hasPlayerDeathView())
+            playerAnimation->restorePlayerDeathView();
         if (!ledge)
         {
-            if (superKick) return false; // Missing bones must not turn a rejected power kick into an ordinary push.
+            // A charged melee ledge probe must not introduce the kick's ordinary
+            // ground push, trip tests or continuing kick watch on supported ground.
+            if (superKick || ledgeOnly) return false;
             if (!continuing)
             {
                 if (!immobile) actor->addExternalVelocity(push);
-                // Creatures keep their own hit animations: no group is imposed on them.
-                MWBase::Environment::get().getMechanicsManager()->staggerActor(
-                    ptr, isCreature ? std::string() : chooseKickReaction(ptr, attacker, direction, 2.f * half.z()));
+                // Creatures keep their own hit animations; blows never stagger the player on level ground.
+                if (!isPlayer)
+                {
+                    const std::string reaction = isCreature
+                        ? std::string()
+                        : (!reactionOverride.empty() ? std::string(reactionOverride)
+                                                     : chooseKickReaction(ptr, attacker, direction, 2.f * half.z()));
+                    MWBase::Environment::get().getMechanicsManager()->staggerActor(ptr, reaction);
+                }
                 // Source rechecks support throughout a push, not only at contact.
                 if (!isCreature || (rig && !immobile))
                     mKickWatches[ptr.mRef]={ptr,attacker,direction,0.f,kick.z()*weight/push.length()};
@@ -1082,33 +1469,131 @@ namespace MWPhysics
                   + bones.at("Bip01 R Calf").getTrans() + bones.at("Bip01 R Foot").getTrans()) * .25f
                 - direction * 5.f // physical calf capsule radius
             : bones.at("Bip01 Spine1").getTrans() - direction * half.x());
-        const osg::Vec3f contact = rig
-            ? osg::Vec3f((lowTrip ? osg::Vec3f(position + osg::Vec3f(0.f, 0.f, half.z() * .3f)) : rootBone) - direction * half.x())
-            : humanContact;
-        MWBase::Environment::get().getMechanicsManager()->staggerActor(ptr);
+        osg::Vec3f creatureContact;
+        if (rig)
+        {
+            if (lowTrip)
+            {
+                osg::Vec3f calfSum;
+                int calfCount = 0;
+                if (rig->mArchetype == CreatureArchetype::Biped)
+                {
+                    for (const auto& part : rig->mParts)
+                    {
+                        const std::string lb = Misc::StringUtils::lowerCase(part.mBone);
+                        if (lb.find("calf") != std::string::npos)
+                        {
+                            calfSum += bones.at(part.mBone).getTrans();
+                            ++calfCount;
+                        }
+                    }
+                }
+                creatureContact = calfCount > 0
+                    ? (calfSum / static_cast<float>(calfCount) - direction * 5.f)
+                    : (position + osg::Vec3f(0.f, 0.f, half.z() * .3f) - direction * half.x());
+            }
+            else
+            {
+                // Hit the upper torso/chest above COM so kicks pitch the torso backward
+                // with limbs trailing, instead of pushing Pelvis straight through the COM.
+                osg::Vec3f chestPos = rootBone + osg::Vec3f(0.f, 0.f, half.z() * .30f);
+                std::optional<osg::Vec3f> spinePos, headPos;
+                for (const auto& part : rig->mParts)
+                {
+                    const std::string lb = Misc::StringUtils::lowerCase(part.mBone);
+                    if (!spinePos && (lb.find("spine") != std::string::npos || lb.find("spjne") != std::string::npos
+                            || lb.find("chest") != std::string::npos || lb.find("thorax") != std::string::npos))
+                        spinePos = bones.at(part.mBone).getTrans();
+                    if (!headPos && (lb.find("head") != std::string::npos || lb.find("neck") != std::string::npos))
+                        headPos = bones.at(part.mBone).getTrans();
+                }
+                const bool tallUprightGeneric = rig->mArchetype != CreatureArchetype::Biped
+                    && half.z() > std::max(half.x(), half.y()) * 1.15f;
+                if (spinePos)
+                {
+                    if ((rig->mArchetype == CreatureArchetype::Biped || tallUprightGeneric)
+                        && spinePos->z() - rootBone.z() < half.z() * .20f)
+                        chestPos = headPos ? ((*spinePos + *headPos) * .5f)
+                                           : (*spinePos + osg::Vec3f(0.f, 0.f, half.z() * .30f));
+                    else
+                        chestPos = *spinePos;
+                }
+                if (tallUprightGeneric)
+                {
+                    // Strike tall upright legless rigs (e.g. Bonelord) on the upper chest above COM
+                    // so kicks pitch them backward cleanly instead of pushing below COM.
+                    chestPos.z() = std::max(chestPos.z(), position.z() + half.z() * 1.30f);
+                    const float contactOffset = std::min(half.x() * .65f, 20.f);
+                    creatureContact = chestPos - direction * contactOffset;
+                }
+                else if (rig->mArchetype != CreatureArchetype::Biped)
+                {
+                    // On long horizontal quadrupeds (e.g. horkers), Spine is already forward of COM
+                    // and half.x() spans the full body length. Keep the boot contact on the upper
+                    // front chest instead of projecting 60+ units ahead of the nose below COM.
+                    chestPos.z() = std::max(chestPos.z(), rootBone.z() + half.z() * .25f);
+                    const float contactOffset = std::min(half.x() * .35f, std::min(half.z() * .75f, 18.f));
+                    creatureContact = chestPos - direction * contactOffset;
+                }
+                else
+                    creatureContact = chestPos - direction * half.x();
+            }
+        }
+        const osg::Vec3f contact = impactPointOverride
+            ? *impactPointOverride
+            : (rig ? creatureContact : humanContact);
+        if (!isPlayer)
+            MWBase::Environment::get().getMechanicsManager()->staggerActor(ptr);
         animation->beginRagdollPose();
         try {
             const auto sample = mRagdollAnimation.find(ptr.mRef);
-            const auto motion = Settings::game().mRagdollEnhancement && sample != mRagdollAnimation.end()
+            const auto motion = !isPlayer && Settings::game().mRagdollEnhancement && sample != mRagdollAnimation.end()
                 ? sample->second.motion : Ragdoll::BoneMotion{};
             Ragdoll::UnsupportedExtremityBones unsupportedBones;
             const auto surfaceVertices = animation->getRagdollExtremityVertices(&unsupportedBones);
             const auto profile = lowTrip ? Ragdoll::KickProfile::LowTrip : Ragdoll::KickProfile::Chest;
             auto body = rig
-                ? std::make_unique<Ragdoll>(ptr,*rig,bones,inherited,kick*weight,mTaskScheduler.get(),contact,profile)
+                ? std::make_unique<Ragdoll>(ptr,*rig,bones,inherited,kick*weight,mTaskScheduler.get(),contact,motion,profile)
                 : std::make_unique<Ragdoll>(ptr,bones,inherited,kick,mTaskScheduler.get(),contact,motion,
                     surfaceVertices,unsupportedBones,profile);
             if (fullKnockdown) body->guardSuperKickSpawn();
+            body->setLivingRagdoll(true);
             mRagdollAnimation.erase(ptr.mRef);
             actor->clearExternalVelocity(); actor->setInertialForce({}); actor->setOnGround(false); actor->setRagdoll(true);
             mRagdolls.emplace(ptr.mRef,std::move(body));
             mKickWatches.erase(ptr.mRef);
             auto& state=mPushRagdolls[ptr.mRef]; state.peakZ=state.previousZ=position.z(); state.attacker=attacker;
             state.knockDown=knockDown;
-            // Every living ragdoll is a disarm, including ordinary knockdowns.
-            world->releaseNpcRagdollEquipment(ptr);
-        } catch (...) {animation->endRagdollPose();throw;}
-        if (!attacker.isEmpty() && !knockDown)
+            state.safeOrigin=position; state.hasSafeOrigin=true;
+            if (isPlayer)
+            {
+                auto& playerStats = ptr.getClass().getCreatureStats(ptr);
+                playerStats.setKnockedDown(true);
+                playerStats.mBrutalBlockRequested = playerStats.mBrutalBlockRaised = playerStats.mBrutalParry = false;
+                playerStats.mBrutalSlidePhase = 0;
+                playerStats.mBrutalSliding = playerStats.mBrutalSlideLow = false;
+                if (auto* camera = world->getCamera())
+                    camera->startPlayerKnockdownView();
+            }
+            else
+            {
+                // Each surviving NPC fall gets one equipment drop roll per held item;
+                // a living player retains held weapons and shield.
+                world->releaseNpcRagdollEquipment(ptr);
+            }
+        } catch (...) {
+            animation->endRagdollPose();
+            if (isPlayer)
+            {
+                ptr.getClass().getCreatureStats(ptr).setKnockedDown(false);
+                if (auto* camera = world->getCamera())
+                    camera->endPlayerKnockdownView();
+                if (playerAnimation && !hadPlayerView)
+                    playerAnimation->restorePlayerDeathView();
+            }
+            throw;
+        }
+        if (!attacker.isEmpty() && !knockDown && !isPlayer)
             MWBase::Environment::get().getLuaManager()->npcKickRagdoll(attacker, ptr);
         return true;
     }
@@ -1163,12 +1648,17 @@ namespace MWPhysics
         mSuperKickVictims.erase(ptr.mRef);
         if (auto push = mPushRagdolls.find(ptr.mRef); push != mPushRagdolls.end())
         {
+            const osg::Vec3f savedOrigin = push->second.safeOrigin;
+            const bool hadOrigin = push->second.hasSafeOrigin;
             push->second = PushRagdoll{};
             push->second.attacker = attacker;
             push->second.peakZ = push->second.previousZ = body.getDynamics()[0].z();
             push->second.knockDown = true;
+            push->second.safeOrigin = savedOrigin;
+            push->second.hasSafeOrigin = hadOrigin;
         }
-        world->releaseNpcRagdollEquipment(ptr);
+        // Each newly created body has handled its initial equipment release.
+        // An existing body keeps any equipment it retained during the fall.
         refreshSuperKickActors();
         return true;
     }
@@ -1247,22 +1737,22 @@ namespace MWPhysics
     }
 
     bool PhysicsSystem::detachNpcRagdollHead(const MWWorld::Ptr& ptr, const osg::Vec3f& cutVelocity,
-        const osg::Vec3f& headAngularImpulse)
+        const osg::Vec3f& headAngularImpulse, bool corpseCut)
     {
-        if (ptr == MWMechanics::getPlayer() || !ptr.getClass().isNpc()
+        if (ptr == MWMechanics::getPlayer() || !ptr.getClass().isActor()
             || !ptr.getClass().getCreatureStats(ptr).isDead())
             return false;
         const auto found = mRagdolls.find(ptr.mRef);
-        return found != mRagdolls.end() && found->second->detachHead(cutVelocity, headAngularImpulse);
+        return found != mRagdolls.end() && found->second->detachHead(cutVelocity, headAngularImpulse, corpseCut);
     }
 
     bool PhysicsSystem::detachNpcRagdollTorso(const MWWorld::Ptr& ptr, const osg::Vec3f& cutVelocity,
-        const osg::Vec3f& upperSeparation, const std::string& savedPose)
+        const osg::Vec3f& upperSeparation, const std::string& savedPose, bool corpseCut)
     {
-        if (ptr == MWMechanics::getPlayer() || !ptr.getClass().isNpc()
+        if (ptr == MWMechanics::getPlayer() || !ptr.getClass().isActor()
             || !ptr.getClass().getCreatureStats(ptr).isDead()) return false;
         const auto found = mRagdolls.find(ptr.mRef);
-        if (found == mRagdolls.end() || !found->second->detachTorso(cutVelocity, upperSeparation, savedPose)) return false;
+        if (found == mRagdolls.end() || !found->second->detachTorso(cutVelocity, upperSeparation, savedPose, corpseCut)) return false;
         if (!savedPose.empty())
             if (auto* animation = MWBase::Environment::get().getWorld()->getAnimation(ptr))
                 for (const auto& [bone, matrix] : found->second->getBonePoses(1.f))
@@ -1279,7 +1769,7 @@ namespace MWPhysics
     bool PhysicsSystem::detachNpcRagdollLimbs(const MWWorld::Ptr& ptr, unsigned mask,
         const osg::Vec3f& cutVelocity, const std::string& savedPose)
     {
-        if (ptr == MWMechanics::getPlayer() || !ptr.getClass().isNpc()
+        if (ptr == MWMechanics::getPlayer() || !ptr.getClass().isActor()
             || !ptr.getClass().getCreatureStats(ptr).isDead()) return false;
         const auto found = mRagdolls.find(ptr.mRef);
         if (found == mRagdolls.end() || !found->second->detachLimbs(mask, cutVelocity, savedPose)) return false;
@@ -1346,6 +1836,12 @@ namespace MWPhysics
         return out;
     }
 
+    bool PhysicsSystem::isNpcGroundedRagdoll(const MWWorld::Ptr& ptr) const
+    {
+        const auto found = mPushRagdolls.find(ptr.mRef);
+        return found != mPushRagdolls.end() && found->second.supported;
+    }
+
     std::map<std::string, double> PhysicsSystem::getNpcRagdollEnhancementState(const MWWorld::Ptr& ptr) const
     {
         const auto found = mRagdolls.find(ptr.mRef);
@@ -1359,6 +1855,301 @@ namespace MWPhysics
         return found != mRagdolls.end() && found->second->applyImpact(part, point, impulse, id);
     }
 
+    bool PhysicsSystem::applyNpcRagdollGroundFinisherImpulse(const MWWorld::Ptr& ptr,
+        const osg::Vec3f& point, float strength, bool pullOut)
+    {
+        if (!Settings::game().mBrutalRagdoll || ptr.isEmpty() || !point.valid())
+            return false;
+        const auto found = mRagdolls.find(ptr.mRef);
+        if (found == mRagdolls.end() || !found->second)
+            return false;
+        return found->second->applyGroundFinisherImpulse(point, strength, pullOut);
+    }
+
+    bool PhysicsSystem::applyMeleeRagdollHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& weapon,
+        int attackType, float attackStrength, bool charged, bool weak, bool slashRight,
+        const osg::Vec3f& origin, const osg::Vec3f& forward, float reach)
+    {
+        if (!Settings::game().mBrutalRagdoll || mRagdolls.empty() || attacker.isEmpty() || !attacker.isInCell()
+            || !origin.valid() || !forward.valid() || reach <= 1.f)
+            return false;
+
+        osg::Vec3f dir = forward;
+        if (dir.normalize() < 1e-3f)
+            return false;
+        osg::Vec3f right = dir ^ osg::Vec3f(0.f, 0.f, 1.f);
+        if (right.normalize() < 1e-3f)
+        {
+            const float yaw = attacker.getRefData().getPosition().rot[2];
+            right.set(std::cos(yaw), -std::sin(yaw), 0.f);
+        }
+        const osg::Vec3f up = right ^ dir;
+
+        const Actor* attackerActor = getActor(attacker);
+        const btCollisionObject* ignoredAttacker = attackerActor ? attackerActor->getCollisionObject() : nullptr;
+
+        struct CorpseRay final : btCollisionWorld::ClosestRayResultCallback
+        {
+            const btCollisionObject* ignored;
+            CorpseRay(const btVector3& from, const btVector3& to, const btCollisionObject* ign)
+                : ClosestRayResultCallback(from, to), ignored(ign)
+            {
+                m_collisionFilterGroup = CollisionType_Actor | CollisionType_Dynamic;
+                m_collisionFilterMask = CollisionType_World | CollisionType_Door | CollisionType_HeightMap
+                    | CollisionType_Dynamic;
+            }
+            bool needsCollision(btBroadphaseProxy* proxy) const override
+            {
+                return proxy->m_clientObject != ignored && ClosestRayResultCallback::needsCollision(proxy);
+            }
+        };
+
+        // Build a compact attack-shaped 3D ray fan so looking down and swinging
+        // at a lying corpse connects cleanly without hitting corpses while swinging in air.
+        std::vector<osg::Vec3f> rays;
+        rays.reserve(7);
+        rays.push_back(dir);
+        if (attackType == ESM::Weapon::AT_Slash)
+        {
+            for (const float angle : { -0.22f, -0.11f, 0.11f, 0.22f })
+            {
+                osg::Vec3f r = dir + right * angle;
+                r.normalize();
+                rays.push_back(r);
+            }
+            for (const float angle : { -0.10f, 0.10f })
+            {
+                osg::Vec3f r = dir + up * angle;
+                r.normalize();
+                rays.push_back(r);
+            }
+        }
+        else if (attackType == ESM::Weapon::AT_Chop)
+        {
+            for (const float angle : { -0.22f, -0.11f, 0.11f, 0.22f })
+            {
+                osg::Vec3f r = dir + up * angle;
+                r.normalize();
+                rays.push_back(r);
+            }
+            for (const float angle : { -0.09f, 0.09f })
+            {
+                osg::Vec3f r = dir + right * angle;
+                r.normalize();
+                rays.push_back(r);
+            }
+        }
+        else
+        {
+            for (const float angle : { -0.09f, 0.09f })
+            {
+                osg::Vec3f rx = dir + right * angle; rx.normalize(); rays.push_back(rx);
+                osg::Vec3f ry = dir + up * angle; ry.normalize(); rays.push_back(ry);
+            }
+        }
+
+        const ESM::RefId attackerSpace = attacker.getCell()->getCell()->getWorldSpace();
+        const btVector3 from = Misc::Convert::toBullet(origin);
+        Ragdoll* bestRagdoll = nullptr;
+        MWWorld::Ptr bestPtr;
+        std::size_t bestPart = 0;
+        osg::Vec3f bestPoint, bestNormal(0.f, 0.f, 1.f);
+        float bestFraction = 2.f;
+
+        for (const osg::Vec3f& rayDir : rays)
+        {
+            CorpseRay ray(from, Misc::Convert::toBullet(origin + rayDir * reach), ignoredAttacker);
+            mTaskScheduler->rayTest(ray.m_rayFromWorld, ray.m_rayToWorld, ray);
+            if (!ray.hasHit() || float(ray.m_closestHitFraction) >= bestFraction)
+                continue;
+            const btCollisionObject* hitObj = ray.m_collisionObject;
+            if (!hitObj)
+                continue;
+            for (const auto& [ragRef, ragdoll] : mRagdolls)
+            {
+                if (!ragdoll || mPushRagdolls.contains(ragRef))
+                    continue;
+                const auto& bodies = ragdoll->getCollisionBodies();
+                const auto foundBody = std::find(bodies.begin(), bodies.end(), hitObj);
+                if (foundBody == bodies.end())
+                    continue;
+                const auto ragPtr = ragdoll->getPtr();
+                if (!ragPtr.isInCell() || !ragPtr.getRefData().isEnabled()
+                    || ragPtr.getCell()->getCell()->getWorldSpace() != attackerSpace)
+                    continue;
+                const auto& stats = ragPtr.getClass().getCreatureStats(ragPtr);
+                if (!stats.isDead() || stats.mBrutalGroundFinisherVictim)
+                    continue;
+                if (ragPtr == mHeldObject && mHeldFragment != 0
+                    && ragdoll->detachedFragment(hitObj) == mHeldFragment)
+                    continue;
+                bestRagdoll = ragdoll.get();
+                bestPtr = ragPtr;
+                bestPart = static_cast<std::size_t>(std::distance(bodies.begin(), foundBody));
+                bestPoint = Misc::Convert::toOsg(ray.m_hitPointWorld);
+                bestNormal = Misc::Convert::toOsg(ray.m_hitNormalWorld);
+                bestFraction = float(ray.m_closestHitFraction);
+                break;
+            }
+        }
+
+        if (!bestRagdoll)
+            return false;
+
+        osg::Vec3f horizForward(dir.x(), dir.y(), 0.f);
+        if (horizForward.normalize() < 1e-3f)
+        {
+            const float yaw = attacker.getRefData().getPosition().rot[2];
+            horizForward.set(std::sin(yaw), std::cos(yaw), 0.f);
+        }
+        osg::Vec3f pushDir;
+        if (attackType == ESM::Weapon::AT_Slash)
+        {
+            const float sideSign = slashRight ? -1.f : 1.f;
+            pushDir = right * (sideSign * 0.80f) + horizForward * 0.45f;
+        }
+        else if (attackType == ESM::Weapon::AT_Chop)
+            pushDir = horizForward * 0.85f;
+        else
+            pushDir = horizForward;
+        if (pushDir.normalize() < 1e-3f)
+            pushDir = horizForward;
+
+        float weight = 2.f;
+        if (!weapon.isEmpty() && weapon.getType() == ESM::REC_WEAP)
+            weight = std::clamp(weapon.get<ESM::Weapon>()->mBase->mData.mWeight, 1.f, 45.f);
+        const float weightScale = std::clamp(0.75f + std::sqrt(weight) * 0.14f, 0.85f, 1.65f);
+        const float chargeScale = weak ? 0.50f
+            : (charged ? 1.35f : (0.70f + 0.40f * std::clamp(attackStrength, 0.f, 1.f)));
+        const float localSpeed = std::clamp(190.f * weightScale * chargeScale, 100.f, 420.f);
+        const float carrySpeed = std::clamp(65.f * weightScale * chargeScale, 30.f, 190.f);
+        const float localLift = std::clamp(localSpeed * 0.22f, 18.f, 80.f);
+        const float carryLift = std::clamp(carrySpeed * 0.24f, 12.f, 45.f);
+
+        const osg::Vec3f localDeltaV = pushDir * localSpeed + osg::Vec3f(0.f, 0.f, localLift);
+        const osg::Vec3f carryDeltaV = pushDir * carrySpeed + osg::Vec3f(0.f, 0.f, carryLift);
+        if (!bestRagdoll->applyCorpseImpulse(bestPart, bestPoint, localDeltaV, carryDeltaV, true))
+            return false;
+
+        const bool werewolfAttacker = !attacker.isEmpty() && attacker.getClass().isNpc()
+            && attacker.getClass().getNpcStats(attacker).isWerewolf();
+        const bool meleeWeaponCut = !weapon.isEmpty() && weapon.getType() == ESM::REC_WEAP
+            && (attackType == ESM::Weapon::AT_Slash || attackType == ESM::Weapon::AT_Chop);
+        if (Settings::game().mBrutalEnabled && Settings::game().mBrutalDismemberment
+            && (meleeWeaponCut || werewolfAttacker))
+        {
+            const std::string_view zone = bestRagdoll->classifyCorpseHitZone(bestPart, bestPoint);
+            if (!zone.empty())
+            {
+                const auto world = MWBase::Environment::get().getWorld();
+                const auto* animation = world ? world->getAnimation(bestPtr) : nullptr;
+                const auto caps = animation ? MWPhysics::classifyHumanoidDismemberment(bestPtr, animation)
+                                            : MWPhysics::DismemberCapabilities{};
+                if (caps.allowed)
+                {
+                    const std::string_view kind = attackType == ESM::Weapon::AT_Slash ? "slash"
+                        : attackType == ESM::Weapon::AT_Chop                          ? "chop"
+                                                                                      : "thrust";
+                    MWBase::Environment::get().getLuaManager()->corpseMeleeHit(
+                        attacker, bestPtr, weapon, kind, charged, weak, zone, caps.canSeverLegs, bestPoint, pushDir);
+                }
+            }
+        }
+
+        // Play at the actual hit point rather than bestPtr: detached heads and severed limbs
+        // can lie far from the corpse reference, where attaching to bestPtr attenuates the hit.
+        MWBase::SoundManager* sndMgr = MWBase::Environment::get().getSoundManager();
+        const float hitPitch = charged ? 0.92f : 1.02f;
+        const bool redBlood = (bestPtr.getType() == ESM::NPC::sRecordId && bestPtr.get<ESM::NPC>()->mBase->mBloodType == 0)
+            || (bestPtr.getType() == ESM::Creature::sRecordId && bestPtr.get<ESM::Creature>()->mBase->mBloodType == 0);
+        const bool metallicCorpse = bestPtr.getType() == ESM::Creature::sRecordId
+            && bestPtr.get<ESM::Creature>()->mBase->mBloodType == 2;
+        if (metallicCorpse)
+        {
+            if (!sndMgr->playSound3D(bestPoint, ESM::RefId::stringRefId("Brutal Sword Stone"), 0.75f, hitPitch))
+                sndMgr->playSound3D(bestPoint, ESM::RefId::stringRefId("Heavy Armor Hit"), 0.85f, hitPitch);
+        }
+        else if (!redBlood
+            || !sndMgr->playSound3D(bestPoint, ESM::RefId::stringRefId("Brutal Flesh Hit"), 0.85f, hitPitch))
+            sndMgr->playSound3D(bestPoint, ESM::RefId::stringRefId("Health Damage"), 0.85f, hitPitch);
+        if (Settings::game().mBrutalEnabled && redBlood)
+        {
+            const auto world = MWBase::Environment::get().getWorld();
+            const std::string_view kind = attackType == ESM::Weapon::AT_Slash ? "slash"
+                : attackType == ESM::Weapon::AT_Chop ? "chop" : "thrust";
+            if (Settings::game().mNpcBloodDecals)
+                if (auto* anim = dynamic_cast<MWRender::ActorAnimation*>(world->getAnimation(bestPtr)))
+                    if (anim->addBloodDecal(bestPoint, bestNormal, kind, charged, -1))
+                        MWBase::Environment::get().getLuaManager()->storeNpcBloodDecals(bestPtr, anim->getBloodDecalData());
+            if (Settings::game().mBrutalWeaponBlood && !weapon.isEmpty() && attacker.getClass().isNpc())
+                if (auto* attackerNpc = dynamic_cast<MWRender::NpcAnimation*>(world->getAnimation(attacker)))
+                {
+                    bool left = false;
+                    if (attacker.getClass().hasInventoryStore(attacker))
+                    {
+                        auto& inv = attacker.getClass().getInventoryStore(attacker);
+                        const auto it = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedLeft);
+                        left = it != inv.end() && *it == weapon;
+                    }
+                    attackerNpc->addWeaponBlood(bestPoint, kind, charged, left);
+                }
+        }
+        return true;
+    }
+
+    namespace
+    {
+        unsigned heldFragmentBitMask(unsigned heldFragment)
+        {
+            if (heldFragment == Ragdoll::HeadFragment) return 1u << 6;
+            if (heldFragment == 1u) return 1u << 1;
+            if (heldFragment == 2u) return 1u << 2;
+            if (heldFragment == 4u) return 1u << 3;
+            if (heldFragment == 8u) return 1u << 4;
+            return 0u;
+        }
+    }
+
+    bool PhysicsSystem::applyProjectileRagdollHit(const MWWorld::Ptr& target, const osg::Vec3f& hitPosition,
+        const osg::Vec3f& velocity, const MWWorld::Ptr& projectile)
+    {
+        if (!Settings::game().mBrutalRagdoll || target.isEmpty() || !hitPosition.valid() || !velocity.valid())
+            return false;
+        const auto ragIt = mRagdolls.find(target.mRef);
+        if (ragIt == mRagdolls.end() || !ragIt->second || mPushRagdolls.contains(target.mRef))
+            return false;
+        const auto& stats = target.getClass().getCreatureStats(target);
+        if (!stats.isDead() || stats.mBrutalGroundFinisherVictim)
+            return false;
+
+        osg::Vec3f dir = velocity;
+        const float speed = dir.normalize();
+        if (speed < 1.f)
+            return false;
+
+        const unsigned heldMask = (target == mHeldObject && mHeldFragment != 0)
+            ? heldFragmentBitMask(mHeldFragment) : 0u;
+
+        float weight = 0.2f;
+        if (!projectile.isEmpty())
+            weight = std::clamp(projectile.getClass().getWeight(projectile), 0.1f, 5.f);
+        const float massScale = std::clamp(0.85f + std::sqrt(weight) * 0.25f, 0.90f, 1.35f);
+        const float speedScale = std::clamp(speed / 2400.f, 0.35f, 1.40f);
+        const float localSpeed = std::clamp(85.f * massScale * speedScale, 35.f, 135.f);
+        const float carrySpeed = std::clamp(18.f * massScale * speedScale, 8.f, 32.f);
+
+        osg::Vec3f pushDir = dir;
+        if (pushDir.z() < -0.5f)
+        {
+            pushDir.z() *= 0.35f;
+            if (pushDir.normalize() < 1e-3f)
+                pushDir = dir;
+        }
+        const osg::Vec3f localDeltaV = pushDir * localSpeed + osg::Vec3f(0.f, 0.f, 14.f);
+        const osg::Vec3f carryDeltaV = pushDir * carrySpeed + osg::Vec3f(0.f, 0.f, 6.f);
+        return ragIt->second->applyCorpseImpulseAtPoint(hitPosition, localDeltaV, carryDeltaV, true, heldMask);
+    }
+
     void PhysicsSystem::sampleNpcRagdollAnimation(float duration)
     {
         if (!Settings::game().mRagdollEnhancement)
@@ -1366,13 +2157,21 @@ namespace MWPhysics
         if (!std::isfinite(duration) || duration <= 0.f)
         { mRagdollAnimation.clear(); return; }
         auto world = MWBase::Environment::get().getWorld();
+        const MWWorld::Ptr playerPtr = MWMechanics::getPlayer();
+        const bool hasPlayer = !playerPtr.isEmpty() && playerPtr.isInCell();
+        const osg::Vec3f playerPos = hasPlayer ? playerPtr.getRefData().getPosition().asVec3() : osg::Vec3f();
+        constexpr float maxPassiveSampleDistSq = 900.f * 900.f;
+        bool rigBuildBudget = true; // Spread first-encounter rig work across sampling frames.
         for (const auto& [ref, actor] : mActors)
         {
             const auto ptr = actor->getPtr();
-            if (ptr.getType() != ESM::REC_NPC_ || ptr == MWMechanics::getPlayer()
+            const bool isNpc = ptr.getType() == ESM::REC_NPC_;
+            const bool isCreature = ptr.getType() == ESM::REC_CREA;
+            if ((!isNpc && !isCreature) || ptr == playerPtr
                 || actor->isRagdoll() || !actor->isActive())
             { mRagdollAnimation.erase(ref); continue; }
-            if (ptr.getClass().getCreatureStats(ptr).isDead())
+            const auto& stats = ptr.getClass().getCreatureStats(ptr);
+            if (stats.isDead())
             {
                 // Scripted death observation can queue activation on a later
                 // frame. Retain the last live velocity briefly, without sampling
@@ -1384,16 +2183,48 @@ namespace MWPhysics
                 }
                 continue;
             }
+            auto& sample = mRagdollAnimation[ref];
+            if (sample.deadAge > 0.f)
+            {
+                sample.bones.clear(); // resurrection starts a fresh sample pair
+                sample.elapsed = 0.f;
+                sample.deadAge = 0.f;
+            }
+            sample.elapsed += duration;
+            // Distant peaceful actors still need limb momentum if killed from range.
+            // Sample them at 10 Hz instead of discarding their history entirely.
+            if (hasPlayer && !stats.getAiSequence().isInCombat())
+            {
+                const osg::Vec3f delta = actor->getPosition() - playerPos;
+                if (delta.length2() > maxPassiveSampleDistSq && !sample.bones.empty() && sample.elapsed < .1f)
+                    continue;
+            }
             auto* animation = world->getAnimation(ptr);
             if (!animation) { mRagdollAnimation.erase(ref); continue; }
-            Ragdoll::BoneMatrices bones;
-            for (const auto& name : Ragdoll::getRequiredBones())
+            const CreatureRig* rig = isCreature ? findCreatureRig(ptr, &rigBuildBudget) : nullptr;
+            if (isCreature && !rig) { mRagdollAnimation.erase(ref); continue; }
+            auto& bones = sample.scratchBones;
+            bones.clear();
+            bool missingBone = false;
+            if (rig)
             {
-                const auto bone = animation->getBoneWorldMatrix(name);
-                if (!bone) { bones.clear(); break; }
-                bones.emplace(name, *bone);
+                for (const auto& part : rig->mParts)
+                {
+                    const auto bone = animation->getBoneWorldMatrix(part.mBone);
+                    if (!bone) { missingBone = true; break; }
+                    bones[part.mBone] = *bone;
+                }
             }
-            if (bones.empty()) { mRagdollAnimation.erase(ref); continue; }
+            else
+            {
+                for (const auto& name : Ragdoll::getRequiredBones())
+                {
+                    const auto bone = animation->getBoneWorldMatrix(name);
+                    if (!bone) { missingBone = true; break; }
+                    bones[name] = *bone;
+                }
+            }
+            if (missingBone) { mRagdollAnimation.erase(ref); continue; }
             // Read the scene root through the same live world-path convention
             // as getBoneWorldMatrix, rather than mixing record/physics coordinates
             // with the evaluated rendered bones.
@@ -1401,20 +2232,21 @@ namespace MWPhysics
             if (!root) { mRagdollAnimation.erase(ref); continue; }
             const auto paths = root->getParentalNodePaths();
             if (paths.empty()) { mRagdollAnimation.erase(ref); continue; }
-            const osg::Matrixf rootWorld = osg::computeLocalToWorld(paths.front());
+            const osg::Matrixf rootWorld = SceneUtil::computeLocalToWorldUnmasked(paths.front());
             bool finiteRoot = true;
             for (int i = 0; i < 16; ++i)
                 finiteRoot = finiteRoot && std::isfinite(rootWorld.ptr()[i]);
             if (!finiteRoot) { mRagdollAnimation.erase(ref); continue; }
             const auto renderedRootPosition = rootWorld.getTrans();
-            auto& sample = mRagdollAnimation[ref];
-            if (sample.deadAge > 0.f) sample.bones.clear(); // resurrection starts a fresh sample pair
-            sample.deadAge = 0.f;
             sample.motion = sample.bones.empty() ? Ragdoll::BoneMotion{}
-                : Ragdoll::sampleAnimationMotion(sample.bones, bones,
-                    renderedRootPosition - sample.renderedRootPosition, duration);
-            sample.bones = std::move(bones);
+                : (rig
+                    ? Ragdoll::sampleCreatureAnimationMotion(*rig, sample.bones, bones,
+                        renderedRootPosition - sample.renderedRootPosition, sample.elapsed, std::move(sample.motion))
+                    : Ragdoll::sampleAnimationMotion(sample.bones, bones,
+                        renderedRootPosition - sample.renderedRootPosition, sample.elapsed, std::move(sample.motion)));
+            sample.bones.swap(bones);
             sample.renderedRootPosition = renderedRootPosition;
+            sample.elapsed = 0.f;
         }
     }
 
@@ -1431,6 +2263,7 @@ namespace MWPhysics
                 MWBase::Environment::get().getMechanicsManager()->forceStateUpdate(actor);
             }
             mKickWatches.clear();
+            mRagdollFootCooldowns.clear();
             return;
         }
 
@@ -1473,8 +2306,14 @@ namespace MWPhysics
         // for the whole group, then select one deterministic residual clock.
         if (!mRagdolls.empty()) mTaskScheduler->waitForRagdollStep();
         processSuperKickContacts();
-        struct Update { MWWorld::Ptr ptr; osg::Vec3f position;
-            std::vector<std::pair<std::string, osg::Matrixf>> poses; };
+        applyNpcRagdollFootNudges(duration);
+        struct Update
+        {
+            MWWorld::Ptr ptr;
+            std::optional<osg::Vec3f> position;
+            std::vector<std::pair<std::string, osg::Matrixf>> poses;
+            bool diedWhileDown;
+        };
         std::vector<Update> updates;
         std::vector<MWWorld::Ptr> cancel;
         std::vector<MWWorld::Ptr> recover;
@@ -1489,8 +2328,12 @@ namespace MWPhysics
                 cancel.push_back(ptr);
                 continue;
             }
-            auto poses = ragdoll->getBonePoses();
-            auto position = ragdoll->getActorPosition(ptr.getRefData().getPosition().asVec3());
+            auto poses = ragdoll->getBonePoses(std::nullopt, true);
+            // The sleeping pose was already published. Avoid computing every
+            // hull's support point and moving an unchanged reference each frame.
+            if (poses.empty() && ragdoll->speed() == 0.f && !mPushRagdolls.contains(ptr.mRef))
+                continue;
+            auto position = ragdoll->getActorPosition();
             if (position && ptr.getClass().getCreatureStats(ptr).isDead())
             {
                 // A corpse's standing pelvis offset places its reference below
@@ -1500,13 +2343,14 @@ namespace MWPhysics
                 // are reapplied below, leaving every rendered limb unchanged.
                 position->z() = ragdoll->retainedBottom();
             }
+            bool diedWhileDown = false;
             if (auto it=mPushRagdolls.find(ptr.mRef); it!=mPushRagdolls.end())
             {
                 auto& push=it->second; push.age+=duration;
                 auto& stats=ptr.getClass().getCreatureStats(ptr);
                 const auto dynamics=ragdoll->getDynamics();
                 const float z=dynamics[0].z();
-                const int mask=CollisionType_World|CollisionType_HeightMap|CollisionType_Door;
+                const int mask=CollisionType_World|CollisionType_HeightMap|CollisionType_Door|CollisionType_CameraOnly;
                 const auto floor=castRay(dynamics[0],osg::Vec3f(dynamics[0].x(),dynamics[0].y(),ragdoll->bottom()-12.f),mask);
                 const bool supported=floor.mHit && floor.mHitNormal.z()>.5f && ragdoll->bottom()-floor.mHitPos.z()<12.f;
                 push.supported=supported;
@@ -1531,68 +2375,673 @@ namespace MWPhysics
                     const float height=std::max(0.f,push.peakZ-z);
                     const float damage=MWMechanics::calculateRagdollFallDamage(ptr,height);
                     ragdoll->recordLanding(height,damage);
-                    if (damage>0.f && !stats.isDead()) ptr.getClass().onHit(ptr,{{"health",damage}},ESM::RefId(),push.attacker,true,MWMechanics::DamageSourceType::Unspecified);
+                    if (damage > 0.f && !stats.isDead())
+                    {
+                        ptr.getClass().onHit(ptr, { { "health", damage } }, ESM::RefId(), push.attacker, true,
+                            MWMechanics::DamageSourceType::Unspecified);
+                        if (push.attacker == MWMechanics::getPlayer() && ptr != push.attacker)
+                            MWBase::Environment::get().getWindowManager()->setEnemy(ptr);
+                    }
                 }
                 if (position) { position->x()=dynamics[0].x();position->y()=dynamics[0].y();position->z()=ragdoll->bottom(); }
-                if (supported && ragdoll->speed()<35.f && ragdoll->angularSpeed()<1.5f) push.settled+=duration;
-                else push.settled=0.f;
-                if (stats.isDead()) mPushRagdolls.erase(it); // retain the same body/momentum as a corpse
+                const bool creatureSettled = ragdoll->isCreature()
+                    && supported && dynamics[1].length() < 30.f
+                    && (ragdoll->angularSpeed() < 3.0f || push.age >= 3.0f);
+                // A sleeping body can bridge railings or rest on a steep slope
+                // without support beneath its pelvis. Safe recovery searches for a floor.
+                const bool restingWithoutSupport = push.age >= 4.f && ragdoll->speed() < 15.f
+                    && ragdoll->angularSpeed() < .8f;
+                if (creatureSettled || restingWithoutSupport
+                    || (!ragdoll->isCreature() && supported && ragdoll->speed() < 35.f
+                        && (ragdoll->angularSpeed() < 1.5f || push.age >= 4.0f)))
+                    push.settled += duration;
+                else
+                    push.settled = 0.f;
+                if (stats.isDead())
+                {
+                    ragdoll->setLivingRagdoll(false);
+                    mPushRagdolls.erase(it); // Retain the same body and momentum as a corpse.
+                    diedWhileDown = true;
+                }
                 // In water there is nothing to come to rest on: the actor swims again.
-                else if (push.age>=2.f && (push.settled>=.35f || (mWaterEnabled && z<mWaterHeight))) recover.push_back(ptr);
+                // An exhausted (knocked out) actor stays down until its fatigue recovers.
+                else if (!stats.mBrutalGroundFinisherVictim
+                    && push.age>=2.f && (push.settled>=.35f || (mWaterEnabled && z<mWaterHeight))
+                    && stats.getFatigue().getCurrent()>=0.f && stats.getFatigue().getBase()>0.f) recover.push_back(ptr);
             }
-            if (position)
-                updates.push_back({ptr, *position, std::move(poses)});
+            // Actor origin and articulated pose are independent: a settled pelvis
+            // can still have a moving arm, while a fully sleeping corpse needs neither.
+            if (position && (*position - ptr.getRefData().getPosition().asVec3()).length2() < 1e-8f)
+                position.reset();
+            // Reanchoring the scene root still needs the cached world-space
+            // skeleton even when the physical parts themselves did not move.
+            if (position && poses.empty())
+                poses = ragdoll->getLastBonePoses();
+            if (position || !poses.empty() || diedWhileDown)
+                updates.push_back({ptr, position, std::move(poses), diedWhileDown});
         }
         for (const auto& ptr : cancel)
             stopNpcRagdoll(ptr);
         for (const auto& update : updates)
         {
             // Cell moves can replace references or unload a corpse; never keep map iterators across World calls.
-            const auto ptr = world->moveObject(update.ptr, update.position, false, false);
+            const auto ptr = update.position ? world->moveObject(update.ptr, *update.position, false, false) : update.ptr;
             if (!mRagdolls.contains(ptr.mRef))
                 continue;
             if (auto* animation = world->getAnimation(ptr); animation && animation->isRagdollPose())
                 for (const auto& [bone, matrix] : update.poses)
                     animation->setBoneWorldMatrix(bone, matrix);
+            if (update.diedWhileDown)
+                world->releaseNpcRagdollEquipment(ptr, true);
         }
-        for (const auto& ptr:recover)
+        for (const auto& recoverPtr : recover)
         {
-            auto* animation=world->getAnimation(ptr);
+            const auto found = mRagdolls.find(recoverPtr.mRef);
+            if (found == mRagdolls.end())
+                continue;
+            MWWorld::Ptr ptr = found->second->getPtr();
+            const bool isPlayer = ptr == MWMechanics::getPlayer();
+            auto* animation = world->getAnimation(ptr);
+            std::vector<std::pair<std::string, osg::Matrixf>> poses;
+            std::optional<osg::Vec3f> safePos;
+            bool recoveredOnGround = false;
             std::string_view standUp;
-            if (animation && Settings::game().mDarkMessiahStandUp && !Settings::game().mBrutalClassicNpcAnimations)
-                if (const auto found=mRagdolls.find(ptr.mRef); found!=mRagdolls.end())
+            std::optional<float> standUpYaw;
+            {
+                // Copy poses before relocating/rotating the actor, which can resample the ragdoll's pose list.
+                poses = found->second->getLastBonePoses();
+                const auto dynamics = found->second->getDynamics();
+                const bool inWater = mWaterEnabled && !dynamics.empty() && dynamics[0].z() < mWaterHeight;
+                std::optional<osg::Vec3f> fallbackOrigin;
+                if (const auto pushIt = mPushRagdolls.find(ptr.mRef);
+                    pushIt != mPushRagdolls.end() && pushIt->second.hasSafeOrigin)
+                    fallbackOrigin = pushIt->second.safeOrigin;
+                if (animation && Settings::game().mDarkMessiahStandUp && !Settings::game().mBrutalClassicNpcAnimations
+                    && (!isPlayer || !inWater))
                 {
                     // SCHED_MM_STAND_UP_FRONT/BACK. Both clips start lying with the head behind the
                     // actor's final facing, face down (front) or face up (back). Turn the actor to
                     // face the ragdoll's feet, then reapply the same world bone poses so the short
                     // recovery blend starts from exactly what is on screen.
-                    // A copy: rotating the actor resamples the ragdoll's pose list.
-                    const std::vector<std::pair<std::string, osg::Matrixf>> poses=found->second->getLastBonePoses();
-                    const auto at=[&](std::string_view name) -> std::optional<osg::Vec3f> {
-                        for (const auto& [bone,matrix]:poses) if (bone==name) return matrix.getTrans();
-                        return std::nullopt; };
-                    const auto pelvis=at("Bip01 Pelvis"), head=at("Bip01 Head");
-                    const auto left=at("Bip01 L UpperArm"), right=at("Bip01 R UpperArm");
+                    const auto at = [&](std::string_view name) -> std::optional<osg::Vec3f> {
+                        for (const auto& [bone, matrix] : poses)
+                            if (bone == name)
+                                return matrix.getTrans();
+                        return std::nullopt;
+                    };
+                    const auto pelvis = at("Bip01 Pelvis"), head = at("Bip01 Head");
+                    const auto left = at("Bip01 L UpperArm"), right = at("Bip01 R UpperArm");
                     if (pelvis && head && left && right)
                     {
-                        const osg::Vec3f up=*head-*pelvis;
-                        osg::Vec3f feet(-up.x(),-up.y(),0.f);
-                        const osg::Vec3f front=(*left-*right)^up;
-                        const std::string_view group=front.z()<0.f ? "brutal_standup_front" : "brutal_standup_back";
-                        if (feet.normalize()>1e-3f && animation->hasAnimation(group))
+                        const osg::Vec3f up = *head - *pelvis;
+                        osg::Vec3f feet(-up.x(), -up.y(), 0.f);
+                        const osg::Vec3f front = (*left - *right) ^ up;
+                        const std::string_view group = front.z() < 0.f ? "brutal_standup_front" : "brutal_standup_back";
+                        if (feet.normalize() > 1e-3f && animation->hasAnimation(group))
                         {
-                            world->rotateObject(ptr,osg::Vec3f(0.f,0.f,std::atan2(feet.x(),feet.y())));
-                            for (const auto& [bone,matrix]:poses) animation->setBoneWorldMatrix(bone,matrix);
-                            standUp=group;
+                            standUpYaw = std::atan2(feet.x(), feet.y());
+                            standUp = group;
                         }
                     }
                 }
-            if (animation) animation->endRagdollPose(standUp.empty() ? .6f : .25f);
+                if (animation && (ptr.getType() == ESM::REC_CREA || isPlayer) && standUp.empty() && poses.size() >= 2)
+                {
+                    // Creatures (and player fallback/water recovery) have no DM stand-up clip and
+                    // recover via animation blend. Align yaw to the lying spine (pelvis->head if
+                    // prone, head->pelvis if supine) so the blend pitches cleanly upright without
+                    // a 180-deg twist.
+                    const auto at = [&](std::string_view name) -> std::optional<osg::Vec3f> {
+                        for (const auto& [bone, matrix] : poses)
+                            if (bone == name)
+                                return matrix.getTrans();
+                        return std::nullopt;
+                    };
+                    const auto pelvis = at("Bip01 Pelvis"), head = at("Bip01 Head");
+                    const auto left = at("Bip01 L UpperArm"), right = at("Bip01 R UpperArm");
+                    if (pelvis && head && left && right)
+                    {
+                        const osg::Vec3f up = *head - *pelvis;
+                        const osg::Vec3f front = (*left - *right) ^ up;
+                        osg::Vec3f riseDir = front.z() < 0.f
+                            ? osg::Vec3f(up.x(), up.y(), 0.f)
+                            : osg::Vec3f(-up.x(), -up.y(), 0.f);
+                        if (riseDir.normalize() > 1e-3f)
+                            standUpYaw = std::atan2(riseDir.x(), riseDir.y());
+                    }
+                }
+                if (auto* actor = getActor(ptr); actor && !dynamics.empty())
+                    safePos = findSafeRecoveryPosition(
+                        actor, dynamics[0], found->second->bottom(), fallbackOrigin, standUpYaw, recoveredOnGround);
+
+                // Tear down physical ragdoll bodies before moveObject/rotateObject:
+                // PhysicsSystem::updateRotation calls stopNpcRagdoll(), which would otherwise
+                // call animation->endRagdollPose(0.f) prematurely and wipe mRagdollPose before
+                // our world-pose reapplication and recovery blend.
+                mKickWatches.erase(ptr.mRef);
+                mSuperKickVictims.erase(ptr.mRef);
+                mPushRagdolls.erase(ptr.mRef);
+                mRagdolls.erase(found);
+                if (auto* actor = getActor(ptr))
+                    actor->setRagdoll(false);
+            }
+            const float relocateDist = safePos ? (*safePos - ptr.getRefData().getPosition().asVec3()).length() : 0.f;
+            const bool relocated = relocateDist > 1e-2f;
+            if (relocated)
+                ptr = world->moveObject(ptr, *safePos, false, false);
+            if (standUpYaw)
+                world->rotateObject(ptr, osg::Vec3f(0.f, 0.f, *standUpYaw));
+            animation = world->getAnimation(ptr);
+            if (animation && (relocated || standUpYaw) && !poses.empty())
+                for (const auto& [bone, matrix] : poses)
+                    animation->setBoneWorldMatrix(bone, matrix);
+            float blendDuration = 0.6f;
+            if (animation)
+            {
+                const float baseBlend = !standUp.empty() ? .25f
+                    : (ptr.getType() == ESM::REC_CREA ? .85f : .65f);
+                blendDuration = baseBlend + std::min(.2f, relocateDist / 200.f);
+                animation->endRagdollPose(blendDuration);
+            }
             stopNpcRagdoll(ptr);
-            if (auto* actor=getActor(ptr)) {actor->setOnGround(false);actor->setInertialForce({});}
+            if (auto* actor = getActor(ptr))
+            {
+                actor->setOnGround(recoveredOnGround);
+                actor->setOnSlope(false);
+                actor->setInertialForce({});
+                actor->setStuckFrames(0);
+                actor->setLastStuckPosition({});
+                actor->updatePosition();
+                mTaskScheduler->updateSingleAabb(mActors.at(ptr.mRef), true);
+            }
             MWBase::Environment::get().getMechanicsManager()->forceStateUpdate(ptr);
-            if (!standUp.empty()) MWBase::Environment::get().getMechanicsManager()->staggerActor(ptr,standUp);
+            if (!standUp.empty())
+                MWBase::Environment::get().getMechanicsManager()->staggerActor(ptr, standUp);
+            else if (ptr.getType() == ESM::REC_CREA)
+                MWBase::Environment::get().getMechanicsManager()->staggerActor(ptr);
+            if (isPlayer)
+            {
+                ptr.getClass().getCreatureStats(ptr).setKnockedDown(true);
+                float recoveryTotal = blendDuration;
+                if (!standUp.empty() && animation)
+                {
+                    const float start = animation->getTextKeyTime(std::string(standUp) + ": start");
+                    const float stop = animation->getTextKeyTime(std::string(standUp) + ": stop");
+                    if (stop > start)
+                        recoveryTotal = stop - start;
+                }
+                if (auto* camera = world->getCamera())
+                    camera->beginPlayerKnockdownRecovery(
+                        standUpYaw.value_or(ptr.getRefData().getPosition().rot[2]), recoveryTotal, standUp);
+            }
         }
+    }
+
+    void PhysicsSystem::applyNpcRagdollFootNudges(float duration)
+    {
+        if (!std::isfinite(duration) || duration <= 0.f)
+            return;
+        if (mRagdolls.empty())
+        {
+            mRagdollFootCooldowns.clear();
+            return;
+        }
+        for (auto it = mRagdollFootCooldowns.begin(); it != mRagdollFootCooldowns.end(); )
+        {
+            bool anyActive = false;
+            for (float& timer : it->second.walk)
+            {
+                if (timer > 0.f)
+                {
+                    timer = std::max(0.f, timer - duration);
+                    anyActive = anyActive || timer > 0.f;
+                }
+            }
+            for (float& timer : it->second.slide)
+            {
+                if (timer > 0.f)
+                {
+                    timer = std::max(0.f, timer - duration);
+                    anyActive = anyActive || timer > 0.f;
+                }
+            }
+            if (!anyActive)
+                it = mRagdollFootCooldowns.erase(it);
+            else
+                ++it;
+        }
+
+        struct MovingActorFoot
+        {
+            const MWWorld::LiveCellRefBase* ref = nullptr;
+            ESM::RefId worldSpace;
+            osg::Vec3f position;
+            osg::Vec3f velocity;
+            float radius = 20.f;
+            float zMin = 0.f;
+            float zMax = 0.f;
+            bool sliding = false;
+        };
+        std::vector<MovingActorFoot> movers;
+        movers.reserve(8);
+        for (const auto& [ref, actor] : mActors)
+        {
+            if (!actor || !actor->isActive() || actor->isRagdoll())
+                continue;
+            const auto ptr = actor->getPtr();
+            if (!ptr.isInCell() || !ptr.getRefData().isEnabled())
+                continue;
+            const auto& stats = ptr.getClass().getCreatureStats(ptr);
+            if (stats.isDead())
+                continue;
+            const osg::Vec3f vel = actor->getSimulationVelocity();
+            const float speedXY = std::hypot(vel.x(), vel.y());
+            if (!std::isfinite(speedXY) || speedXY < 40.f)
+                continue;
+            osg::Vec3f pos = actor->getPosition();
+            const osg::Vec3f half = actor->getHalfExtents();
+            if (!pos.valid() || !half.valid())
+                continue;
+            const bool sliding = stats.mBrutalSliding;
+            float radius = std::clamp(std::max(half.x(), half.y()) * 0.95f, 14.f, 38.f);
+            if (sliding)
+            {
+                pos.x() += (vel.x() / speedXY) * 16.f;
+                pos.y() += (vel.y() / speedXY) * 16.f;
+                radius *= 1.20f;
+            }
+            const float footHeight = std::clamp(half.z() * 1.35f, 36.f, 92.f);
+            movers.push_back(MovingActorFoot{
+                ref,
+                ptr.getCell()->getCell()->getWorldSpace(),
+                pos,
+                osg::Vec3f(vel.x(), vel.y(), 0.f),
+                radius,
+                pos.z() - 6.f,
+                pos.z() + footHeight,
+                sliding,
+            });
+        }
+        if (movers.empty())
+            return;
+
+        // Query Bullet's dynamic broadphase once across all moving actors so both
+        // intact corpses and far-flung detached fragments are filtered spatially by
+        // their actual world AABBs before ever taking the exclusive physics lock.
+        std::vector<std::pair<btVector3, btVector3>> footBoxes;
+        footBoxes.reserve(movers.size());
+        for (const auto& mover : movers)
+        {
+            footBoxes.emplace_back(
+                btVector3(mover.position.x() - mover.radius, mover.position.y() - mover.radius, mover.zMin),
+                btVector3(mover.position.x() + mover.radius, mover.position.y() + mover.radius, mover.zMax));
+        }
+
+        std::vector<PhysicsTaskScheduler::RagdollBroadphaseHit> broadphaseHits;
+        mTaskScheduler->queryRagdollBodiesInAabbs(footBoxes, broadphaseHits);
+        if (broadphaseHits.empty())
+            return;
+
+        std::vector<PhysicsTaskScheduler::RagdollFootQuery> queries;
+        std::vector<RagdollFootCooldownKey> queryKeys;
+        std::set<std::pair<std::size_t, const MWWorld::LiveCellRefBase*>> queuedPairs;
+
+        for (const auto& hit : broadphaseHits)
+        {
+            if (hit.boxIndex >= movers.size() || !hit.ref || !hit.body)
+                continue;
+            const auto pairKey = std::make_pair(hit.boxIndex, hit.ref);
+            if (queuedPairs.contains(pairKey))
+                continue;
+            const auto ragIt = mRagdolls.find(hit.ref);
+            if (ragIt == mRagdolls.end() || !ragIt->second || mPushRagdolls.contains(hit.ref))
+                continue;
+            const auto& ragdoll = *ragIt->second;
+            btActionInterface* action = ragdoll.getStepAction();
+            if (!action)
+                continue;
+            const auto ragPtr = ragdoll.getPtr();
+            if (!ragPtr.isInCell() || !ragPtr.getRefData().isEnabled())
+                continue;
+            const auto& stats = ragPtr.getClass().getCreatureStats(ragPtr);
+            if (!stats.isDead() || stats.mBrutalGroundFinisherVictim)
+                continue;
+            const auto& mover = movers[hit.boxIndex];
+            if (mover.worldSpace != ragPtr.getCell()->getCell()->getWorldSpace())
+                continue;
+
+            const auto& bodies = ragdoll.getCollisionBodies();
+            const auto bodyIt = std::find(bodies.begin(), bodies.end(), hit.body);
+            if (bodyIt == bodies.end())
+                continue;
+            const std::size_t part = static_cast<std::size_t>(std::distance(bodies.begin(), bodyIt));
+            const unsigned fragBit = 1u << ragdoll.fragmentIndex(part);
+
+            const unsigned heldMask = (ragPtr == mHeldObject && mHeldFragment != 0)
+                ? heldFragmentBitMask(mHeldFragment) : 0u;
+            const RagdollFootCooldownKey key{ mover.ref, hit.ref };
+            unsigned cooldownMask = 0u;
+            if (const auto cdIt = mRagdollFootCooldowns.find(key); cdIt != mRagdollFootCooldowns.end())
+            {
+                const auto& activeTimers = mover.sliding ? cdIt->second.slide : cdIt->second.walk;
+                for (unsigned frag = 0; frag < 7; ++frag)
+                    if (activeTimers[frag] > 0.f)
+                        cooldownMask |= (1u << frag);
+            }
+            const unsigned ignoredMask = heldMask | cooldownMask;
+            if ((ignoredMask & fragBit) != 0)
+                continue;
+
+            queuedPairs.insert(pairKey);
+            PhysicsTaskScheduler::RagdollFootQuery query;
+            query.action = action;
+            query.contact.position = Misc::Convert::toBullet(mover.position);
+            query.contact.velocity = Misc::Convert::toBullet(mover.velocity);
+            query.contact.radius = mover.radius;
+            query.contact.zMin = mover.zMin;
+            query.contact.zMax = mover.zMax;
+            query.contact.ignoredFragmentMask = ignoredMask;
+            query.contact.sliding = mover.sliding;
+            queries.push_back(query);
+            queryKeys.push_back(key);
+        }
+
+        if (queries.empty())
+            return;
+
+        mTaskScheduler->applyRagdollFootNudges(queries);
+
+        for (std::size_t i = 0; i < queries.size(); ++i)
+        {
+            const unsigned mask = queries[i].nudgedMask;
+            auto& timers = mRagdollFootCooldowns[queryKeys[i]];
+            // A tilted limb can overlap the broadphase box without touching the
+            // foot cylinder. Back off failed narrowphase probes as well, instead
+            // of taking the physics lock and repeating GJK every render frame.
+            if (!mask)
+            {
+                for (unsigned frag = 0; frag < 7; ++frag)
+                    if (!(queries[i].contact.ignoredFragmentMask & (1u << frag)))
+                    {
+                        auto& timer = queries[i].contact.sliding ? timers.slide[frag] : timers.walk[frag];
+                        timer = std::max(timer, 0.10f);
+                    }
+                continue;
+            }
+            for (unsigned frag = 0; frag < 7; ++frag)
+            {
+                if (!(mask & (1u << frag)))
+                    continue;
+                if (queries[i].contact.sliding)
+                {
+                    timers.slide[frag] = 0.55f;
+                    timers.walk[frag] = std::max(timers.walk[frag], 0.55f);
+                }
+                else
+                {
+                    timers.walk[frag] = 0.20f;
+                }
+            }
+        }
+    }
+
+    osg::Vec3f PhysicsSystem::findSafeRecoveryPosition(Actor* actor, const osg::Vec3f& com, float bottomZ,
+        const std::optional<osg::Vec3f>& fallbackOrigin, const std::optional<float>& targetYaw, bool& outOnGround)
+    {
+        outOnGround = false;
+        const int staticMask = CollisionType_World | CollisionType_HeightMap | CollisionType_Door;
+        const osg::Vec3f half = actor->getHalfExtents();
+        const osg::Quat curQuat = Misc::Convert::toOsg(actor->getCollisionObject()->getWorldTransform().getRotation());
+        const osg::Vec3f curOffset = actor->getCollisionObjectPosition() - osg::Vec3f(actor->getPosition());
+        const osg::Vec3f localOffset = curQuat.inverse() * curOffset;
+        const osg::Quat targetQuat = (!actor->isRotationallyInvariant() && targetYaw)
+            ? osg::Quat(*targetYaw, osg::Vec3f(0.f, 0.f, -1.f))
+            : curQuat;
+        const btQuaternion rotation = Misc::Convert::toBullet(targetQuat);
+        const osg::Vec3f centerOffset = targetQuat * localOffset;
+        btCollisionShape* shape = actor->getCollisionObject()->getCollisionShape();
+
+        // Find true floor height at a candidate (x, y) near refZ without climbing onto high walls/ledges.
+        const auto findFloor = [&](float x, float y, float startZ, float minZ, float& floorZ) -> bool {
+            const auto hit = castRay(osg::Vec3f(x, y, startZ), osg::Vec3f(x, y, minZ), staticMask);
+            if (hit.mHit && hit.mHitNormal.z() > 0.5f)
+            {
+                floorZ = hit.mHitPos.z() + sGroundOffset;
+                return true;
+            }
+            return false;
+        };
+
+        struct RecoveryClearanceCallback final : btCollisionWorld::ContactResultCallback
+        {
+            const btCollisionObject* selfActor = nullptr;
+            const btCollisionObject* probe = nullptr;
+            btVector3 contactSum{ 0, 0, 0 };
+            btScalar maxX = 0, maxY = 0, maxZ = 0;
+            btScalar minDistance = 0;
+
+            RecoveryClearanceCallback(const btCollisionObject* self, const btCollisionObject* testProbe)
+                : selfActor(self)
+                , probe(testProbe)
+            {
+                m_collisionFilterGroup = CollisionType_Actor;
+                m_collisionFilterMask = CollisionType_World | CollisionType_HeightMap | CollisionType_Door;
+            }
+
+            bool needsCollision(btBroadphaseProxy* proxy) const override
+            {
+                if (proxy->m_clientObject == selfActor)
+                    return false;
+                if (proxy->m_collisionFilterGroup & (CollisionType_Dynamic | CollisionType_Actor))
+                    return false;
+                const auto* object = static_cast<const btCollisionObject*>(proxy->m_clientObject);
+                const auto* body = btRigidBody::upcast(object);
+                if (body && body->getInvMass() > 0.f)
+                    return false;
+                return ContactResultCallback::needsCollision(proxy);
+            }
+
+            btScalar addSingleResult(btManifoldPoint& contact, const btCollisionObjectWrapper* object0, int, int,
+                const btCollisionObjectWrapper*, int, int) override
+            {
+                if (contact.m_distance1 >= 0)
+                    return 0;
+                // Compound convex collision algorithms can report the probe as
+                // manifold body B even though contactTest received it first.
+                const btScalar sign = object0->getCollisionObject() == probe ? btScalar(1) : btScalar(-1);
+                const btVector3 delta = contact.m_normalWorldOnB * (-contact.m_distance1 * sign);
+                contactSum += delta;
+                maxX = std::max(std::abs(delta.x()), maxX);
+                maxY = std::max(std::abs(delta.y()), maxY);
+                maxZ = std::max(std::abs(delta.z()), maxZ);
+                if (contact.m_distance1 < minDistance)
+                    minDistance = contact.m_distance1;
+                return 0;
+            }
+        };
+
+        const auto testClearance = [&](const osg::Vec3f& footPos, btVector3& pushDelta, float& minDist) -> bool {
+            btCollisionObject probe;
+            probe.setCollisionShape(shape);
+            btTransform transform(rotation, Misc::Convert::toBullet(footPos + centerOffset));
+            probe.setWorldTransform(transform);
+            RecoveryClearanceCallback cb(actor->getCollisionObject(), &probe);
+            mTaskScheduler->contactTest(&probe, cb);
+            minDist = float(cb.minDistance);
+            btVector3 delta = cb.contactSum;
+            if (std::abs(delta.x()) > cb.maxX && cb.maxX > 0)
+                delta *= cb.maxX / std::abs(delta.x());
+            if (std::abs(delta.y()) > cb.maxY && cb.maxY > 0)
+                delta *= cb.maxY / std::abs(delta.y());
+            if (std::abs(delta.z()) > cb.maxZ && cb.maxZ > 0)
+                delta *= cb.maxZ / std::abs(delta.z());
+            pushDelta = delta;
+            return cb.minDistance >= -0.05f;
+        };
+
+        // 1. Start at (com.x, com.y) snapped to true floor (or water / bottomZ).
+        float baseZ = bottomZ;
+        bool baseGrounded = findFloor(com.x(), com.y(), std::max(com.z(), bottomZ + 24.f), bottomZ - 32.f, baseZ);
+        const bool inWater = mWaterEnabled && com.z() < mWaterHeight;
+        if (!baseGrounded && inWater)
+            baseZ = bottomZ;
+
+        const osg::Vec3f baseCandidate(com.x(), com.y(), baseZ);
+        btVector3 pushDelta(0, 0, 0);
+        float baseMinDist = 0.f;
+        if (testClearance(baseCandidate, pushDelta, baseMinDist))
+        {
+            outOnGround = baseGrounded;
+            return baseCandidate;
+        }
+
+        // Line-of-sight anchor on the ragdoll's own side of every wall.
+        // Allow stepping clear of low floor clutter/crates/beds at waist height if headroom is clear,
+        // while strictly rejecting any path that crosses a wall, pillar, door, or overhanging root.
+        const osg::Vec3f losAnchor(com.x(), com.y(), std::max(com.z(), baseZ + 28.f));
+        const osg::Vec3f losHigh(com.x(), com.y(), std::max(losAnchor.z(), baseZ + 56.f));
+        const bool canUseHighLos = !castRay(losAnchor, losHigh, staticMask).mHit;
+        const auto unobstructedFromCom = [&](const osg::Vec3f& footPos) -> bool {
+            const osg::Vec3f chest(footPos.x(), footPos.y(), footPos.z() + std::min(half.z(), 48.f));
+            const osg::Vec3f flat(footPos.x(), footPos.y(), losAnchor.z());
+            const bool lowClear = ((flat - losAnchor).length2() <= 1.f || !castRay(losAnchor, flat, staticMask).mHit)
+                && ((chest - losAnchor).length2() <= 1.f || !castRay(losAnchor, chest, staticMask).mHit);
+            if (lowClear)
+                return true;
+            if (!canUseHighLos)
+                return false;
+            const osg::Vec3f flatHigh(footPos.x(), footPos.y(), losHigh.z());
+            const osg::Vec3f headCand(footPos.x(), footPos.y(), footPos.z() + std::min(half.z() * 1.5f, 96.f));
+            return ((flatHigh - losHigh).length2() <= 1.f || !castRay(losHigh, flatHigh, staticMask).mHit)
+                && ((chest - losHigh).length2() <= 1.f || !castRay(losHigh, chest, staticMask).mHit)
+                && !castRay(flatHigh, headCand, staticMask).mHit;
+        };
+
+        // 2. Iterative outward push-out along Bullet's contact normals, strictly on the ragdoll's side of walls.
+        osg::Vec3f current = baseCandidate;
+        bool currentGrounded = baseGrounded;
+        float currentDist = baseMinDist;
+        btVector3 curPush = pushDelta;
+        for (int iter = 0; iter < 6; ++iter)
+        {
+            btVector3 step(curPush.x(), curPush.y(), 0);
+            const btScalar horizLen = step.length();
+            if (horizLen > btScalar(1e-3))
+                step += (step / horizLen) * btScalar(sCollisionMargin + 0.5f);
+            else if (curPush.z() > btScalar(1e-3) && curPush.z() <= btScalar(Constants::sStepSizeUp))
+                step = btVector3(0, 0, curPush.z() + sCollisionMargin);
+            else
+                break;
+
+            osg::Vec3f next = current + Misc::Convert::toOsg(step);
+            float nextFloor = next.z();
+            const bool nextGrounded = findFloor(next.x(), next.y(), std::max(losAnchor.z(), next.z() + 24.f),
+                baseZ - 48.f, nextFloor);
+            if (nextGrounded && std::abs(nextFloor - baseZ) <= 48.f)
+                next.z() = nextFloor;
+            else if (!inWater && !nextGrounded)
+                break;
+
+            if (!unobstructedFromCom(next))
+                break;
+
+            btVector3 nextPush(0, 0, 0);
+            float nextDist = 0.f;
+            const bool clear = testClearance(next, nextPush, nextDist);
+            if (clear)
+            {
+                outOnGround = nextGrounded;
+                return next;
+            }
+            if (nextDist > currentDist + 0.05f)
+            {
+                current = next;
+                currentGrounded = nextGrounded;
+                currentDist = nextDist;
+                curPush = nextPush;
+            }
+            else
+                break;
+        }
+
+        // 3. Concentric ring search around (com.x, com.y) for the nearest unobstructed standing space
+        // (handles overhangs like Telvanni roots, beds, tables, rocks, and concave wall corners).
+        osg::Vec2f preferDir(0.f, 0.f);
+        if (fallbackOrigin)
+            preferDir = osg::Vec2f(fallbackOrigin->x() - com.x(), fallbackOrigin->y() - com.y());
+        if (preferDir.length2() < 1.f)
+            preferDir = osg::Vec2f(float(pushDelta.x()), float(pushDelta.y()));
+        if (preferDir.length2() > 1e-4f)
+            preferDir.normalize();
+
+        osg::Vec3f bestFallback = current;
+        bool bestFallbackGrounded = currentGrounded;
+        float bestFallbackDist = currentDist;
+
+        constexpr int kAngles = 16;
+        constexpr float kPi = 3.14159265358979323846f;
+        std::array<osg::Vec2f, kAngles> dirs;
+        for (int a = 0; a < kAngles; ++a)
+        {
+            const float angle = (2.f * kPi * a) / kAngles;
+            dirs[a] = osg::Vec2f(std::sin(angle), std::cos(angle));
+        }
+        if (preferDir.length2() > 0.5f)
+        {
+            std::sort(dirs.begin(), dirs.end(), [&](const osg::Vec2f& lhs, const osg::Vec2f& rhs) {
+                return (lhs * preferDir) > (rhs * preferDir);
+            });
+        }
+
+        for (float radius : { 10.f, 20.f, 32.f, 44.f, 58.f, 76.f, 96.f })
+        {
+            for (const osg::Vec2f& dir : dirs)
+            {
+                const float cx = com.x() + dir.x() * radius;
+                const float cy = com.y() + dir.y() * radius;
+                float cz = baseZ;
+                const bool grounded = findFloor(cx, cy, std::max(losAnchor.z(), baseZ + 32.f), baseZ - 64.f, cz);
+                if (!grounded && !inWater)
+                    continue;
+                if (grounded && std::abs(cz - baseZ) > 56.f)
+                    continue;
+                const osg::Vec3f candidate(cx, cy, cz);
+                if (!unobstructedFromCom(candidate))
+                    continue;
+                btVector3 candPush(0, 0, 0);
+                float candDist = 0.f;
+                if (testClearance(candidate, candPush, candDist))
+                {
+                    outOnGround = grounded;
+                    return candidate;
+                }
+                if (candDist > bestFallbackDist + 0.5f)
+                {
+                    bestFallback = candidate;
+                    bestFallbackGrounded = grounded;
+                    bestFallbackDist = candDist;
+                }
+            }
+        }
+
+        // 4. Last-resort fallback: only return to the standing origin if it is reasonably nearby
+        // (never teleport across a room over obstacles) and clear.
+        if (fallbackOrigin && (*fallbackOrigin - baseCandidate).length2() <= 96.f * 96.f)
+        {
+            float fz = fallbackOrigin->z();
+            const bool fGrounded = findFloor(fallbackOrigin->x(), fallbackOrigin->y(),
+                fallbackOrigin->z() + 32.f, fallbackOrigin->z() - 48.f, fz);
+            const osg::Vec3f fCandidate(fallbackOrigin->x(), fallbackOrigin->y(), fGrounded ? fz : fallbackOrigin->z());
+            btVector3 fPush(0, 0, 0);
+            float fDist = 0.f;
+            if (unobstructedFromCom(fCandidate) && testClearance(fCandidate, fPush, fDist))
+            {
+                outOnGround = fGrounded;
+                return fCandidate;
+            }
+        }
+
+        outOnGround = bestFallbackGrounded;
+        return bestFallback;
     }
 
     std::vector<osg::Vec3f> PhysicsSystem::getNpcRagdollState(const MWWorld::Ptr& ptr) const
@@ -1636,7 +3085,7 @@ namespace MWPhysics
         for (const auto& [ptr, pos] : mActorsPositions)
             world->moveObject(ptr, pos, false, false);
 
-        if (player != nullptr)
+        if (player != nullptr && !player->isRagdoll())
             world->moveObject(player->getPtr(), player->getSimulationPosition(), false, false);
     }
 
@@ -1715,6 +3164,8 @@ namespace MWPhysics
 
     void PhysicsSystem::updateWater()
     {
+        mTaskScheduler->setWater(mWaterEnabled, mWaterHeight);
+
         if (mWaterCollisionObject)
         {
             mTaskScheduler->removeCollisionObject(mWaterCollisionObject.get());
@@ -1757,6 +3208,1013 @@ namespace MWPhysics
         stats.setAttribute(frameNumber, "Physics HeightFields", static_cast<double>(mHeightFields.size()));
     }
 
+    namespace
+    {
+        struct CollectUnscaledVerticesVisitor final : osg::NodeVisitor
+        {
+            osg::Matrixf mMatrix = osg::Matrixf::identity();
+            std::vector<osg::Vec3f> mVertices;
+
+            CollectUnscaledVerticesVisitor()
+                : osg::NodeVisitor(TRAVERSE_ACTIVE_CHILDREN)
+            {
+            }
+
+            void collectGeometry(const osg::Geometry* geometry)
+            {
+                if (!geometry)
+                    return;
+                const auto* vertices = dynamic_cast<const osg::Vec3Array*>(geometry->getVertexArray());
+                if (!vertices || vertices->empty())
+                    return;
+                const std::size_t step = vertices->size() > 8192 ? (vertices->size() / 8192) + 1 : 1;
+                for (std::size_t v = 0; v < vertices->size() && mVertices.size() < 65536; v += step)
+                    mVertices.push_back((*vertices)[v] * mMatrix);
+            }
+
+            void apply(osg::Node& node) override
+            {
+                if (node.getNodeMask() == 0)
+                    return;
+                traverse(node);
+            }
+
+            void apply(osg::Transform& transform) override
+            {
+                if (transform.getNodeMask() == 0)
+                    return;
+                const osg::Matrixf prev = mMatrix;
+                osg::Matrix next(mMatrix);
+                transform.computeLocalToWorldMatrix(next, this);
+                mMatrix = osg::Matrixf(next);
+                traverse(transform);
+                mMatrix = prev;
+            }
+
+            void apply(osg::Drawable& drawable) override
+            {
+                if (drawable.getNodeMask() == 0)
+                    return;
+                if (const auto* morph = dynamic_cast<const SceneUtil::MorphGeometry*>(&drawable))
+                    collectGeometry(morph->getSourceGeometry().get());
+                else if (const auto* rig = dynamic_cast<const SceneUtil::RigGeometry*>(&drawable))
+                    collectGeometry(rig->getSourceGeometry().get());
+            }
+
+            void apply(osg::Geometry& geometry) override
+            {
+                if (geometry.getNodeMask() == 0)
+                    return;
+                collectGeometry(&geometry);
+            }
+        };
+
+        osg::BoundingBox computeChildLocalBounds(const osg::Node* baseNode)
+        {
+            osg::ComputeBoundsVisitor cbv;
+            cbv.setTraversalMode(osg::NodeVisitor::TRAVERSE_ACTIVE_CHILDREN);
+            if (const auto* group = baseNode ? baseNode->asGroup() : nullptr)
+                for (unsigned i = 0; i < group->getNumChildren(); ++i)
+                    if (auto* child = const_cast<osg::Node*>(group->getChild(i)); child && child->getNodeMask() != 0)
+                        child->accept(cbv);
+            return cbv.getBoundingBox();
+        }
+
+        std::vector<osg::Vec3f> collectObjectVertices(const osg::Node* baseNode)
+        {
+            CollectUnscaledVerticesVisitor visitor;
+            if (const auto* group = baseNode ? baseNode->asGroup() : nullptr)
+                for (unsigned i = 0; i < group->getNumChildren(); ++i)
+                    if (auto* child = const_cast<osg::Node*>(group->getChild(i)); child && child->getNodeMask() != 0)
+                        child->accept(visitor);
+            if (visitor.mVertices.size() < 4 && baseNode)
+            {
+                const osg::BoundingBox bb = computeChildLocalBounds(baseNode);
+                if (bb.valid())
+                {
+                    visitor.mVertices.clear();
+                    for (unsigned c = 0; c < 8; ++c)
+                        visitor.mVertices.push_back(bb.corner(c));
+                }
+            }
+            return visitor.mVertices;
+        }
+    }
+
+    bool PhysicsSystem::canHoldObject(const MWWorld::ConstPtr& ptr) const
+    {
+        if (ptr.isEmpty() || !ptr.isInCell() || !ptr.getRefData().isEnabled() || ptr.getClass().isActor())
+            return false;
+        const unsigned int type = ptr.getType();
+        bool validType = (type == ESM::REC_MISC || type == ESM::REC_ALCH || type == ESM::REC_INGR
+            || type == ESM::REC_BOOK || type == ESM::REC_APPA || type == ESM::REC_CLOT
+            || type == ESM::REC_ARMO || type == ESM::REC_WEAP || type == ESM::REC_LOCK
+            || type == ESM::REC_PROB || type == ESM::REC_REPA);
+        if (type == ESM::REC_LIGH)
+            validType = (ptr.get<ESM::Light>()->mBase->mData.mFlags & ESM::Light::Carry) != 0;
+        if (!validType)
+            return false;
+        const float weight = ptr.getClass().getWeight(ptr);
+        if (!std::isfinite(weight) || weight > 150.f)
+            return false;
+        float radius = 0.f;
+        if (const Object* obj = getObject(ptr))
+            radius = obj->getDynamicHalfExtents().length();
+        else
+        {
+            const osg::BoundingBox bb = computeChildLocalBounds(ptr.getRefData().getBaseNode());
+            if (!bb.valid())
+                return false;
+            radius = bb.radius() * std::max(0.1f, ptr.getCellRef().getScale());
+        }
+        return std::isfinite(radius) && radius <= 110.f;
+    }
+
+    std::vector<std::pair<osg::Vec3f, osg::Vec3f>> PhysicsSystem::getDynamicPropPromotionBoxes(float dt) const
+    {
+        return mTaskScheduler->getActiveDynamicPropBoxes(dt);
+    }
+
+    bool PhysicsSystem::promoteSleepingProp(const MWWorld::Ptr& ptr)
+    {
+        if (!(Settings::game().mBrutalDynamicProps || Settings::game().mBrutalObjectGrab))
+            return false;
+        if (!canHoldObject(ptr))
+            return false;
+        std::shared_ptr<Object> object;
+        if (auto found = mObjects.find(ptr.mRef); found != mObjects.end())
+        {
+            if (btRigidBody::upcast(found->second->getCollisionObject()))
+                return false;
+            object = found->second;
+        }
+        const auto* baseNode = ptr.getRefData().getBaseNode();
+        if (!baseNode)
+            return false;
+        const auto vertices = collectObjectVertices(baseNode);
+        if (!object)
+        {
+            auto shape = osg::ref_ptr<Resource::BulletShape>(new Resource::BulletShape);
+            shape->mCollisionShape.reset(new btBoxShape(btVector3(1.f, 1.f, 1.f)));
+            shape->mVisualCollisionType = Resource::VisualCollisionType::Default;
+            auto instance = Resource::makeInstance(shape);
+            object = std::make_shared<Object>(
+                ptr, instance, baseNode->getAttitude(), CollisionType_World, mTaskScheduler.get());
+            mObjects.emplace(ptr.mRef, object);
+        }
+        const float weight = std::max(0.f, ptr.getClass().getWeight(ptr));
+        const float mass = std::clamp(weight * .5f, .25f, 50.f);
+        std::optional<osg::Vec3f> roomHint;
+        const MWWorld::Ptr player = MWMechanics::getPlayer();
+        if (!player.isEmpty() && player.isInCell() && ptr.isInCell()
+            && player.getCell()->getCell()->getWorldSpace() == ptr.getCell()->getCell()->getWorldSpace())
+            roomHint = player.getRefData().getPosition().asVec3() + osg::Vec3f(0.f, 0.f, 80.f);
+        mTaskScheduler->addSleepingProp(object, vertices, mass, roomHint);
+        return true;
+    }
+
+    bool PhysicsSystem::wakeDynamicProp(const MWWorld::Ptr& ptr)
+    {
+        if (!(Settings::game().mBrutalDynamicProps || Settings::game().mBrutalObjectGrab))
+            return false;
+        if (!canHoldObject(ptr))
+            return false;
+        promoteSleepingProp(ptr);
+        const auto found = mObjects.find(ptr.mRef);
+        if (found == mObjects.end())
+            return false;
+        mTaskScheduler->wakeDynamicProp(found->second);
+        return true;
+    }
+
+    std::pair<MWWorld::Ptr, unsigned> PhysicsSystem::findDetachedGrabFragment(
+        const MWWorld::Ptr& player, const osg::Vec3f& from, const osg::Vec3f& to) const
+    {
+        if (!Settings::game().mBrutalObjectGrab || !player.isInCell() || mRagdolls.empty())
+            return {};
+        const auto* actor = getActor(player);
+        struct GrabRay final : btCollisionWorld::ClosestRayResultCallback
+        {
+            const btCollisionObject* player;
+            GrabRay(const btVector3& from, const btVector3& to, const btCollisionObject* ignored)
+                : ClosestRayResultCallback(from, to), player(ignored)
+            {
+                m_collisionFilterGroup = CollisionType_Actor | CollisionType_Dynamic;
+                m_collisionFilterMask = CollisionType_World | CollisionType_Door | CollisionType_HeightMap
+                    | CollisionType_Dynamic | CollisionType_Actor;
+            }
+            bool needsCollision(btBroadphaseProxy* proxy) const override
+            {
+                return proxy->m_clientObject != player && ClosestRayResultCallback::needsCollision(proxy);
+            }
+        };
+        const auto cast = [&](const osg::Vec3f& end) {
+            GrabRay ray(Misc::Convert::toBullet(from), Misc::Convert::toBullet(end),
+                actor ? actor->getCollisionObject() : nullptr);
+            mTaskScheduler->rayTest(ray.m_rayFromWorld, ray.m_rayToWorld, ray);
+            return ray;
+        };
+        const auto fragmentAt = [&](const GrabRay& ray) -> std::pair<MWWorld::Ptr, unsigned> {
+            if (!ray.hasHit())
+                return {};
+            for (const auto& [ref, ragdoll] : mRagdolls)
+                if (const unsigned fragment = ragdoll->detachedFragment(ray.m_collisionObject))
+                {
+                    if (!ragdoll->canGrabDetachedFragment(fragment))
+                        return {};
+                    const auto ptr = ragdoll->getPtr();
+                    if (ptr.isInCell() && player.isInCell() && ptr.getRefData().isEnabled()
+                        && ptr.getCell()->getCell()->getWorldSpace() == player.getCell()->getCell()->getWorldSpace())
+                        return { ptr, fragment };
+                }
+            return {};
+        };
+        const auto central = cast(to);
+        if (auto hit = fragmentAt(central); hit.second)
+            return hit;
+
+        // A small crosshair tolerance covers the edges of irregular skin and
+        // tiny movements of a fragment that has not quite stopped rolling.
+        auto forward = to - from;
+        const float reach = forward.normalize();
+        if (reach < 1.f)
+            return {};
+        auto right = forward ^ osg::Vec3f(0, 0, 1);
+        if (right.normalize() < .001f)
+            right.set(1, 0, 0);
+        const auto up = right ^ forward;
+        std::pair<MWWorld::Ptr, unsigned> best;
+        float fraction = std::min(1.f, float(central.m_closestHitFraction) + .045f);
+        for (const auto& lateral : { right, -right, up, -up })
+        {
+            auto direction = forward + lateral * .036f;
+            direction.normalize();
+            const auto ray = cast(from + direction * reach);
+            if (ray.m_closestHitFraction < fraction)
+                if (auto hit = fragmentAt(ray); hit.second)
+                {
+                    best = std::move(hit);
+                    fraction = ray.m_closestHitFraction;
+                }
+        }
+        return best;
+    }
+
+    bool PhysicsSystem::holdObject(const MWWorld::Ptr& ptr, const MWWorld::Ptr& holder, HeldObjectInfo* info,
+        unsigned fragment)
+    {
+        if (!Settings::game().mBrutalObjectGrab || hasHeldObject())
+            return false;
+        const Actor* holderActor = getActor(holder);
+        const btCollisionObject* owner = holderActor ? holderActor->getCollisionObject() : nullptr;
+        if (fragment)
+        {
+            const auto found = mRagdolls.find(ptr.mRef);
+            if (found == mRagdolls.end())
+                return false;
+            const auto& ragdoll = *found->second;
+            float fragMass = 0.f, fragMaxExtent = 0.f;
+            if (!ragdoll.canGrabDetachedFragment(fragment, &fragMass, &fragMaxExtent))
+                return false;
+            auto bodies = ragdoll.detachedBodies(fragment);
+            const bool arm = fragment == 4u || fragment == 8u;
+            // Grip the forearm, retaining the elbow's relative pose. The upper-arm
+            // capsule can end at a broad clothing/cut surface that is not a handle.
+            if (arm && bodies.size() == 2)
+                std::swap(bodies[0], bodies[1]);
+            osg::Vec3f lo, hi;
+            const float mass = mTaskScheduler->holdDetachedFragment(
+                bodies, ragdoll.detachedJoints(fragment), owner, lo, hi, mHeldPickupTransform);
+            if (mass <= 0.f)
+                return false;
+            mHeldObject = ptr;
+            mHeldFragment = fragment;
+            mHeldMass = mass;
+            mHeldPoseReady = false;
+            mHeldVelocity = {};
+            mHeldGrip = {};
+            auto& grip = mHeldGrip;
+            grip.center = grip.contact = (lo + hi) * .5f;
+            grip.half = (hi - lo) * .5f;
+            if (fragment == Ragdoll::HeadFragment)
+            {
+                // The capsule only defines the neck axis. Use the rendered
+                // head bone to find the face and crown in that capsule's frame.
+                const auto& bone = ragdoll.getHeadBoneFromBody();
+                grip.head = true;
+                grip.headUp = osg::Matrixf::transform3x3(osg::Vec3f(1, 0, 0), bone);
+                grip.headUp.normalize();
+                grip.headForward = osg::Matrixf::transform3x3(osg::Vec3f(0, 1, 0), bone);
+                grip.headForward -= grip.headUp * (grip.headForward * grip.headUp);
+                grip.headForward.normalize();
+                grip.contact -= grip.headUp * grip.half.y();
+                grip.thickness = ragdoll.isCreature() ? std::clamp(grip.half[2], 3.f, 14.f) : grip.half[2];
+                if (ragdoll.isCreature() && (fragMass > 11.f || fragMaxExtent > 34.f))
+                    grip.dual = true;
+            }
+            else
+            {
+                // The grip collider's Y axis follows the forearm or calf. A limb
+                // needs a closed cylindrical grip rather than the open prop-support pose.
+                grip.lengthAxis = 1;
+                grip.depthAxis = 2;
+                grip.contact = arm ? osg::Vec3f() : osg::Vec3f(0.f, -2.f, 0.f);
+                grip.narrowEnd = true;
+                grip.shaft = arm;
+                grip.thickness = ragdoll.isCreature()
+                    ? std::clamp(grip.half[2], arm ? 4.f : 5.f, 10.f)
+                    : (arm ? 4.f : 5.f);
+                if (ragdoll.isCreature() && (fragMass > 11.f || fragMaxExtent > 34.f))
+                    grip.dual = true;
+            }
+            if (info)
+                *info = { grip.half, mass, grip.half.length(), grip.dual };
+            return true;
+        }
+        if (!canHoldObject(ptr))
+            return false;
+        const auto* baseNode = ptr.getRefData().getBaseNode();
+        if (!baseNode)
+            return false;
+        const auto vertices = collectObjectVertices(baseNode);
+        std::shared_ptr<Object> object;
+        if (auto found = mObjects.find(ptr.mRef); found != mObjects.end())
+            object = found->second;
+        else
+        {
+            auto shape = osg::ref_ptr<Resource::BulletShape>(new Resource::BulletShape);
+            shape->mCollisionShape.reset(new btBoxShape(btVector3(1.f, 1.f, 1.f)));
+            shape->mVisualCollisionType = Resource::VisualCollisionType::Default;
+            auto instance = Resource::makeInstance(shape);
+            object = std::make_shared<Object>(ptr, instance, baseNode->getAttitude(),
+                CollisionType_World, mTaskScheduler.get());
+            mObjects.emplace(ptr.mRef, object);
+        }
+        const float weight = std::max(0.f, ptr.getClass().getWeight(ptr));
+        const float mass = std::clamp(weight * .5f, .25f, 50.f);
+        mHeldPickupTransform.makeRotate(baseNode->getAttitude());
+        mHeldPickupTransform.setTrans(baseNode->getPosition());
+        mTaskScheduler->holdObject(object, vertices, mass, owner);
+        mHeldObject = ptr;
+        mHeldFragment = 0;
+        mHeldMass = mass;
+        const osg::Vec3f half = object->getDynamicHalfExtents();
+        const float radius = half.length();
+        const bool dualGrip = weight >= 6.f || radius >= 18.f;
+        mHeldPoseReady = false;
+        mHeldVelocity = {};
+        mHeldGrip = {};
+        auto& grip = mHeldGrip;
+        grip.dual = dualGrip;
+        grip.shield = dualGrip && ptr.getType() == ESM::REC_ARMO
+            && ptr.get<ESM::Armor>()->mBase->mData.mType == ESM::Armor::Shield;
+        const float scale = ptr.getCellRef().getScale();
+        osg::BoundingBox bounds;
+        for (const auto& vertex : vertices)
+            bounds.expandBy(vertex * scale);
+        grip.center = bounds.valid() ? bounds.center() : osg::Vec3f();
+        grip.half = bounds.valid() ? (bounds._max - bounds._min) * .5f : half;
+        grip.contact = grip.center;
+        const auto largest = [&](int a, int b) { return grip.half[a] >= grip.half[b] ? a : b; };
+        const auto section = [&](int axis, float fraction, float band) {
+            const float along = grip.center[axis] + fraction * grip.half[axis];
+            osg::BoundingBox slice;
+            for (const auto& vertex : vertices)
+            {
+                const auto point = vertex * scale;
+                if (std::abs(point[axis] - along) <= grip.half[axis] * band)
+                    slice.expandBy(point);
+            }
+            return slice;
+        };
+        grip.lengthAxis = largest(largest(0, 1), 2);
+        if (dualGrip)
+        {
+            grip.depthAxis = grip.half[0] < grip.half[1] ? 0 : 1;
+            if (grip.half[2] < grip.half[grip.depthAxis])
+                grip.depthAxis = 2;
+            // A flat prop spans its broad horizontal axis; a long prop spans its shaft.
+            grip.lengthAxis = grip.depthAxis == 0 ? 1 : 0;
+            const int other = 3 - grip.depthAxis - grip.lengthAxis;
+            if (!grip.shield && grip.half[other] > grip.half[grip.lengthAxis] * 1.4f)
+                grip.lengthAxis = other;
+            const int length = grip.lengthAxis, width = 3 - length - grip.depthAxis;
+            grip.span = grip.half[length];
+            if (grip.shield)
+            {
+                float nearRim = grip.center[grip.depthAxis];
+                for (const auto& vertex : vertices)
+                {
+                    const auto point = vertex * scale;
+                    if (std::abs(point[length] - grip.center[length]) >= grip.span * .86f)
+                        nearRim = std::min(nearRim, point[grip.depthAxis]);
+                }
+                grip.shieldDepth = grip.center[grip.depthAxis] - nearRim;
+                grip.span *= .90f;
+                // The vanilla rings and straps are reused by several shield meshes.
+                // Only fit their grips when both pieces of hardware are present.
+                const auto containsVertex = [&](const osg::Vec3f& sample) {
+                    return std::any_of(vertices.begin(), vertices.end(),
+                        [&](const auto& vertex) { return (vertex - sample).length2() < .04f; });
+                };
+                if (grip.depthAxis == 2 && grip.lengthAxis == 0
+                    && containsVertex({ 3.02f, -.21f, -5.36f })
+                    && containsVertex({ -11.84f, -.05f, -3.03f }))
+                {
+                    grip.shieldStraps = true;
+                    grip.shieldGrips = { osg::Vec3f(4.26f, -.21f, -4.32f) * scale,
+                        osg::Vec3f(-11.38f, .40f, -2.25f) * scale };
+                    grip.shieldGripRadii = { 1.18f * scale, 1.8f * scale };
+                }
+            }
+            // On a long prop, prefer the visibly narrower portion of its axis
+            // rather than placing one hand on the heavy head.
+            if (!grip.shield && grip.span > grip.half[width] * 1.9f)
+            {
+                float bestWidth = grip.half[width];
+                for (const float end : { -.48f, .48f })
+                {
+                    const auto slice = section(length, end, .50f);
+                    if (!slice.valid())
+                        continue;
+                    const auto size = slice._max - slice._min;
+                    const float sectionWidth = std::max(size[width], size[grip.depthAxis]) * .5f;
+                    if (sectionWidth < .65f || sectionWidth >= bestWidth)
+                        continue;
+                    bestWidth = sectionWidth;
+                    grip.shaft = true;
+                    grip.contact = slice.center();
+                    grip.contact[length] = grip.center[length] + end * .56f * grip.half[length];
+                    grip.span = std::min(grip.half[length] * .38f, 15.f);
+                    grip.thickness = sectionWidth;
+                }
+                // Uniform shafts (e.g. staves, brooms, fishing poles) have equal
+                // width on both halves, so hold near the center within arm span.
+                if (!grip.shaft && grip.half[length] > 18.f)
+                {
+                    grip.shaft = true;
+                    grip.contact = grip.center;
+                    grip.span = std::min(grip.half[length] * .38f, 15.f);
+                    grip.thickness = std::max(.65f, std::min(grip.half[width], grip.half[grip.depthAxis]));
+                }
+            }
+            if (grip.shaft && ptr.getType() == ESM::REC_WEAP)
+            {
+                const auto type = ptr.get<ESM::Weapon>()->mBase->mData.mType;
+                grip.uprightShaft = type == ESM::Weapon::BluntTwoClose || type == ESM::Weapon::BluntTwoWide;
+            }
+        }
+        else
+        {
+            const int axis = grip.lengthAxis;
+            const int a = (axis + 1) % 3, b = (axis + 2) % 3;
+            const float halfLength = grip.half[axis];
+            grip.thickness = std::max(grip.half[a], grip.half[b]);
+            if (halfLength > std::max(4.f, grip.thickness * 1.35f))
+            {
+                float bestFit = grip.thickness * .84f;
+                for (const float fraction : { -.85f, -.60f, .60f, .85f })
+                {
+                    const float along = grip.center[axis] + fraction * halfLength;
+                    const auto slice = section(axis, fraction, .25f);
+                    if (!slice.valid())
+                        continue;
+                    const auto size = slice._max - slice._min;
+                    const float width = std::max(size[a], size[b]) * .5f;
+                    // Leave room on either side of the palm instead of grabbing
+                    // the very end of a bottle or a narrow decorative cap.
+                    const float fit = width + (std::abs(fraction) > .8f ? .65f : 0.f);
+                    if (width >= .65f && fit < bestFit)
+                    {
+                        bestFit = fit;
+                        grip.contact = slice.center();
+                        grip.contact[axis] = std::clamp(along, slice._min[axis], slice._max[axis]);
+                        grip.thickness = width;
+                        grip.narrowEnd = true;
+                    }
+                }
+            }
+            if (grip.narrowEnd)
+                grip.depthAxis = a;
+            else
+            {
+                grip.depthAxis = 2;
+                grip.lengthAxis = largest(0, 1);
+                const auto base = section(2, -.9f, .30f);
+                if (base.valid())
+                    grip.contact = base.center();
+                grip.contact.z() = grip.center.z();
+                grip.contact.z() -= grip.half.z();
+                grip.thickness = std::max(grip.half.x(), grip.half.y());
+            }
+        }
+        if (info)
+        {
+            info->halfExtents = half;
+            info->mass = mass;
+            info->radius = radius;
+            info->dualGrip = dualGrip;
+        }
+        return true;
+    }
+
+    void PhysicsSystem::placeHeldObject(const osg::Vec3f& origin, const osg::Quat& rotation, float duration)
+    {
+        const auto* object = mHeldFragment ? nullptr : getObject(mHeldObject);
+        const auto center = object ? origin + Misc::Convert::toOsg(object->getDynamicCenterWorldOffset(rotation)) : origin;
+        if (mHeldPoseReady && duration > 0.f)
+        {
+            auto velocity = (center - mHeldLastCenter) / duration;
+            const float speed = velocity.length();
+            if (speed > 650.f)
+                velocity *= 650.f / speed;
+            const float blend = 1.f - std::exp(-duration * 40.f);
+            mHeldVelocity += (velocity - mHeldVelocity) * blend;
+        }
+        mHeldLastCenter = center;
+        mHeldPoseReady = true;
+        mTaskScheduler->setHeldPose(center, rotation, object);
+    }
+
+    void PhysicsSystem::poseHeldFragment(MWRender::Animation& animation) const
+    {
+        if (const auto found = mRagdolls.find(mHeldObject.mRef); found != mRagdolls.end())
+            for (const auto& [bone, pose] : found->second->detachedBonePoses(mHeldFragment))
+                animation.setBoneWorldMatrix(bone, pose);
+    }
+
+    float PhysicsSystem::sweepHeldObject(const osg::Vec3f& from, const osg::Vec3f& to, const osg::Quat& rotation) const
+    {
+        osg::Vec3f offset;
+        if (!mHeldFragment)
+            if (const auto* object = getObject(mHeldObject))
+                offset = Misc::Convert::toOsg(object->getDynamicCenterWorldOffset(rotation));
+        return mTaskScheduler->sweepHeldPose(from + offset, to + offset, rotation);
+    }
+
+    bool PhysicsSystem::heldObjectPoseClear(const osg::Vec3f& origin, const osg::Quat& rotation,
+        const osg::Vec3f& eye) const
+    {
+        osg::Vec3f offset;
+        if (!mHeldFragment)
+            if (const auto* object = getObject(mHeldObject))
+                offset = Misc::Convert::toOsg(object->getDynamicCenterWorldOffset(rotation));
+        return mTaskScheduler->heldPoseClear(origin + offset, rotation, eye);
+    }
+
+    bool PhysicsSystem::releaseHeldObject(const MWWorld::Ptr& holder, const osg::Vec3f& eyePos,
+        const osg::Vec3f& throwDir, float throwSpeed, bool adrenaline)
+    {
+        if (!hasHeldObject())
+        {
+            mHeldObject = MWWorld::Ptr();
+            mHeldFragment = 0;
+            return false;
+        }
+        const float mass = mHeldMass;
+        const Actor* holderActor = holder.isEmpty() ? nullptr : getActor(holder);
+        const btCollisionObject* owner = holderActor ? holderActor->getCollisionObject() : nullptr;
+
+        osg::Vec3f aim = throwDir;
+        if (aim.normalize() < 1e-4f)
+            aim = osg::Vec3f(0, 1, 0);
+        osg::Vec3f vel, ang;
+        bool thrown = false;
+        if (throwSpeed <= 0.f)
+        {
+            vel = aim * 30.f + osg::Vec3f(0, 0, -15.f);
+            ang = osg::Vec3f(.8f, -.6f, .3f);
+        }
+        else
+        {
+            const int aimMask = CollisionType_World | CollisionType_Actor | CollisionType_Door
+                | CollisionType_HeightMap | CollisionType_Dynamic | CollisionType_CameraOnly;
+            const auto aimHit = castRay(eyePos, eyePos + aim * 2000.f, { holder, mHeldObject }, {}, aimMask, CollisionType_Actor);
+            const osg::Vec3f aimPoint = aimHit.mHit ? aimHit.mHitPos : (eyePos + aim * 1200.f);
+            const osg::Vec3f curCenter = mTaskScheduler->getHeldCenter();
+            osg::Vec3f launchDir = aimPoint - curCenter;
+            if ((aimPoint - eyePos).length() < 35.f || launchDir.normalize() < 1e-3f)
+                launchDir = aim;
+            if (adrenaline)
+            {
+                const float massFactor = std::clamp(1.18f - std::log10(std::max(1.f, mass)) * .12f, .88f, 1.15f);
+                const float speed = std::clamp(throwSpeed * 1.45f * massFactor, 1250.f, 1750.f);
+                vel = launchDir * speed + osg::Vec3f(0, 0, 18.f);
+            }
+            else
+            {
+                const float massFactor = std::clamp(1.15f - std::log10(std::max(1.f, mass)) * .25f, .68f, 1.12f);
+                const float speed = std::clamp(throwSpeed * massFactor, 650.f, 1300.f);
+                vel = launchDir * speed + osg::Vec3f(0, 0, 55.f);
+            }
+            // Keep the aimed flight predictable while transferring the actual hand motion.
+            const float along = mHeldVelocity * launchDir;
+            vel += launchDir * std::clamp(along * .35f, -110.f, 150.f)
+                + (mHeldVelocity - launchDir * along) * .10f;
+            osg::Vec3f right = launchDir ^ osg::Vec3f(0, 0, 1);
+            if (right.normalize() < 1e-4f)
+                right = osg::Vec3f(1, 0, 0);
+            ang = right * 8.f + launchDir * 3.f + osg::Vec3f(0, 0, -2.f);
+            thrown = true;
+        }
+        const bool released = mTaskScheduler->releaseHeldObject(owner, vel, ang, thrown, adrenaline, mass);
+        if (mHeldFragment != 0)
+            if (const auto found = mRagdolls.find(mHeldObject.mRef); found != mRagdolls.end())
+                found->second->syncDetachedFragmentTransforms(mHeldFragment);
+        mHeldObject = MWWorld::Ptr();
+        mHeldFragment = 0;
+        return released;
+    }
+
+    bool PhysicsSystem::settleHeldObjectForTransition(const MWWorld::Ptr& holder, osg::Vec3f& outOrigin,
+        osg::Quat& outRotation, unsigned& outFragment)
+    {
+        if (!hasHeldObject())
+        {
+            mHeldObject = MWWorld::Ptr();
+            mHeldFragment = 0;
+            outFragment = 0;
+            return false;
+        }
+        const MWWorld::Ptr item = mHeldObject;
+        const unsigned fragment = mHeldFragment;
+        outFragment = fragment;
+        const float mass = mHeldMass;
+        const Actor* holderActor = holder.isEmpty() ? nullptr : getActor(holder);
+        const btCollisionObject* owner = holderActor ? holderActor->getCollisionObject() : nullptr;
+
+        const osg::Vec3f curCenter = mTaskScheduler->getHeldCenter();
+        const osg::Quat curRot = mTaskScheduler->getHeldRotation();
+        const osg::Vec3f holderPos = holder.isEmpty() ? curCenter : holder.getRefData().getPosition().asVec3();
+        const osg::Vec3f holderHalf = holderActor ? holderActor->getHalfExtents() : osg::Vec3f(16.f, 16.f, 60.f);
+        const float probeZ = holderPos.z() + std::max(24.f, holderHalf.z());
+        const osg::Vec3f probeStart(holderPos.x(), holderPos.y(), probeZ);
+
+        float radius = 8.f;
+        float bottomOffset = 0.f;
+        if (fragment == 0)
+        {
+            if (mHeldGrip.half.length2() > 1e-4f)
+            {
+                radius = std::clamp(std::max(mHeldGrip.half.x(), mHeldGrip.half.y()), 4.f, 24.f);
+                bottomOffset = mHeldGrip.center.z() - mHeldGrip.half.z();
+            }
+            else if (const Object* obj = getObject(item); obj && obj->getShapeInstance()
+                && obj->getShapeInstance()->mCollisionShape)
+            {
+                btVector3 localMin(0, 0, 0), localMax(0, 0, 0);
+                obj->getShapeInstance()->mCollisionShape->getAabb(btTransform::getIdentity(), localMin, localMax);
+                radius = std::clamp(std::max(static_cast<float>(localMax.x() - localMin.x()),
+                    static_cast<float>(localMax.y() - localMin.y())) * 0.5f, 4.f, 24.f);
+                bottomOffset = static_cast<float>(localMin.z());
+            }
+        }
+        else
+        {
+            radius = std::clamp(std::max({ mHeldGrip.half.x(), mHeldGrip.half.y(), mHeldGrip.half.z() }), 6.f, 20.f);
+        }
+
+        const int staticMask = CollisionType_World | CollisionType_HeightMap | CollisionType_Door;
+        osg::Vec3f dirXY(curCenter.x() - holderPos.x(), curCenter.y() - holderPos.y(), 0.f);
+        const float rawDist = dirXY.normalize();
+        float dropDist = std::min(rawDist, 32.f);
+        if (dropDist > 1e-3f)
+        {
+            const auto wallHit = castRay(probeStart, probeStart + dirXY * (dropDist + radius + 6.f),
+                { holder, item }, {}, staticMask, CollisionType_Default);
+            if (wallHit.mHit)
+                dropDist = std::max(0.f, (wallHit.mHitPos - probeStart).length() - radius - 6.f);
+        }
+        else
+        {
+            dropDist = 0.f;
+        }
+
+        osg::Vec3f dropXY = probeStart + dirXY * dropDist;
+        auto downHit = castRay(dropXY, dropXY - osg::Vec3f(0.f, 0.f, 500.f), { holder, item }, {}, staticMask,
+            CollisionType_Default);
+        if (!downHit.mHit && dropDist > 1e-3f)
+        {
+            dropXY = probeStart;
+            downHit = castRay(dropXY, dropXY - osg::Vec3f(0.f, 0.f, 500.f), { holder, item }, {}, staticMask,
+                CollisionType_Default);
+        }
+        const float floorZ = downHit.mHit ? downHit.mHitPos.z() : holderPos.z();
+
+        if (fragment == 0)
+        {
+            const float yaw = Misc::toEulerAnglesZYX(curRot).z();
+            outRotation = osg::Quat(yaw, osg::Vec3f(0.f, 0.f, -1.f));
+            outOrigin = osg::Vec3f(dropXY.x(), dropXY.y(), floorZ - bottomOffset + 0.25f);
+            placeHeldObject(outOrigin, outRotation, 0.f);
+        }
+        else
+        {
+            outRotation = curRot;
+            outOrigin = osg::Vec3f(dropXY.x(), dropXY.y(), floorZ + radius);
+            placeHeldObject(outOrigin, outRotation, 0.f);
+            if (auto* animation = MWBase::Environment::get().getWorld()->getAnimation(item))
+                poseHeldFragment(*animation);
+        }
+
+        const bool released = mTaskScheduler->releaseHeldObject(owner, osg::Vec3f(), osg::Vec3f(), false, false, mass);
+        if (fragment != 0)
+            if (const auto found = mRagdolls.find(item.mRef); found != mRagdolls.end())
+                found->second->syncDetachedFragmentTransforms(fragment);
+        mHeldObject = MWWorld::Ptr();
+        mHeldFragment = 0;
+        return released;
+    }
+
+    void PhysicsSystem::clearHeldObject()
+    {
+        if (mTaskScheduler)
+            mTaskScheduler->clearHeldState();
+        mHeldObject = MWWorld::Ptr();
+        mHeldFragment = 0;
+        mHeldPoseReady = false;
+        mHeldVelocity = {};
+        mHeldGrip = {};
+    }
+
+    float PhysicsSystem::getMinDetachedFragmentDistance(const MWWorld::Ptr& ptr, const osg::Vec3f& from) const
+    {
+        if (mHeldFragment != 0 && ptr == mHeldObject && hasHeldObject())
+            return 0.f;
+        if (mRagdolls.empty())
+            return std::numeric_limits<float>::infinity();
+        const auto found = mRagdolls.find(ptr.mRef);
+        if (found == mRagdolls.end())
+            return std::numeric_limits<float>::infinity();
+        return found->second->minDetachedFragmentDistance(from);
+    }
+
+    MWWorld::DetachedFragmentValues PhysicsSystem::getDetachedFragmentDistances(
+        const MWWorld::Ptr& ptr, const osg::Vec3f& from) const
+    {
+        if (mRagdolls.empty())
+            return {};
+        const auto found = mRagdolls.find(ptr.mRef);
+        if (found == mRagdolls.end())
+            return {};
+        auto distances = found->second->detachedFragmentDistances(from);
+        if (mHeldFragment != 0 && ptr == mHeldObject && hasHeldObject())
+        {
+            bool updated = false;
+            for (auto& [frag, dist] : distances)
+            {
+                if (frag == mHeldFragment)
+                {
+                    dist = 0.f;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated)
+                distances.push_back({ mHeldFragment, 0.f });
+        }
+        return distances;
+    }
+
+    bool PhysicsSystem::hasHeldObject() const
+    {
+        return !mHeldObject.isEmpty() && mTaskScheduler->hasHeldObject();
+    }
+
+    MWWorld::Ptr PhysicsSystem::getHeldObject() const
+    {
+        return hasHeldObject() ? mHeldObject : MWWorld::Ptr();
+    }
+
+    std::vector<ThrownObjectHit> PhysicsSystem::takeThrownObjectHits()
+    {
+        const auto raw = mTaskScheduler->takeFlyingObjectHits();
+        if (raw.empty())
+            return {};
+        std::vector<ThrownObjectHit> out;
+        out.reserve(raw.size());
+        for (const auto& entry : raw)
+        {
+            ThrownObjectHit hit;
+            for (const auto& [ref, obj] : mObjects)
+                if (obj->getCollisionObject() == entry.item)
+                { hit.item = obj->getPtr(); break; }
+            if (hit.item.isEmpty())
+                for (const auto& [ref, ragdoll] : mRagdolls)
+                    if (ragdoll->detachedFragment(entry.item))
+                    { hit.item = ragdoll->getPtr(); break; }
+            for (const auto& [ref, actor] : mActors)
+            {
+                if (actor->getCollisionObject() == entry.actor)
+                    hit.victim = actor->getPtr();
+                if (actor->getCollisionObject() == entry.owner)
+                    hit.attacker = actor->getPtr();
+            }
+            if (hit.victim.isEmpty())
+            {
+                for (const auto& [ref, ragdoll] : mRagdolls)
+                {
+                    const auto& bodies = ragdoll->getCollisionBodies();
+                    if (const auto found = std::find(bodies.begin(), bodies.end(), entry.actor); found != bodies.end())
+                    {
+                        hit.victim = ragdoll->getPtr();
+                        hit.ragdollPart = static_cast<int>(std::distance(bodies.begin(), found));
+                        break;
+                    }
+                }
+            }
+            if (hit.victim.isEmpty())
+                continue;
+            hit.hitPos = entry.hitPos;
+            hit.velocity = entry.velocity;
+            hit.hitNormal = entry.hitNormal;
+            hit.mass = entry.mass;
+            hit.adrenaline = entry.adrenaline;
+            out.push_back(std::move(hit));
+        }
+        return out;
+    }
+
+    std::vector<DynamicObjectImpact> PhysicsSystem::takeDynamicImpacts()
+    {
+        const auto raw = mTaskScheduler->takeDynamicImpacts();
+        if (raw.empty())
+            return {};
+        std::vector<DynamicObjectImpact> out;
+        out.reserve(raw.size());
+        for (const auto& entry : raw)
+        {
+            MWWorld::Ptr itemPtr;
+            for (const auto& [ref, obj] : mObjects)
+                if (obj->getCollisionObject() == entry.item)
+                { itemPtr = obj->getPtr(); break; }
+            if (!itemPtr.isEmpty())
+                out.push_back(DynamicObjectImpact{ itemPtr, entry.position, entry.normal, entry.speed });
+        }
+        return out;
+    }
+
+    std::string PhysicsSystem::chooseThrownReaction(const MWWorld::Ptr& ptr, const MWWorld::Ptr& attacker,
+        const osg::Vec3f& hitPos, const osg::Vec3f& direction, float) const
+    {
+        osg::Vec3f fromDir(-direction.x(), -direction.y(), 0.f);
+        if (fromDir.normalize() < 1e-4f && !attacker.isEmpty())
+        {
+            fromDir = attacker.getRefData().getPosition().asVec3() - ptr.getRefData().getPosition().asVec3();
+            fromDir.z() = 0.f;
+            if (fromDir.normalize() < 1e-4f)
+                fromDir = osg::Vec3f(0, 1, 0);
+        }
+        else if (fromDir.length2() < 1e-4f)
+            fromDir = osg::Vec3f(0, 1, 0);
+
+        const float rotZ = ptr.getRefData().getPosition().rot[2];
+        const osg::Vec3f npcForward(std::sin(rotZ), std::cos(rotZ), 0.f);
+        const osg::Vec3f npcRight(std::cos(rotZ), -std::sin(rotZ), 0.f);
+        const float frontDot = npcForward * fromDir;
+        const float rightDot = npcRight * fromDir;
+        const char* side = std::abs(frontDot) >= std::abs(rightDot)
+            ? (frontDot >= 0.f ? "front" : "back")
+            : (rightDot >= 0.f ? "right" : "left");
+
+        bool head = false;
+        auto world = MWBase::Environment::get().getWorld();
+        if (const auto* animation = world->getAnimation(ptr))
+        {
+            if (const auto headMat = animation->getBoneWorldMatrix("Bip01 Head"))
+                head = hitPos.z() >= headMat->getTrans().z() - 6.f;
+        }
+        if (!head)
+        {
+            const auto* actor = getActor(ptr);
+            const float height = actor ? 2.f * actor->getRenderingHalfExtents().z() : 128.f;
+            if (!world->getAnimation(ptr) || !world->getAnimation(ptr)->getBoneWorldMatrix("Bip01 Head"))
+                head = hitPos.z() >= ptr.getRefData().getPosition().asVec3().z() + height * .72f;
+        }
+        return std::string("brutal_push_") + (head ? "head_" : "body_") + side;
+    }
+
+    ThrownObjectHitResult PhysicsSystem::applyNpcThrownHit(const ThrownObjectHit& hit)
+    {
+        ThrownObjectHitResult result;
+        if (hit.victim.isEmpty() || !hit.victim.isInCell() || !hit.victim.getRefData().isEnabled()
+            || !hit.victim.getClass().isActor() || hit.victim == hit.attacker)
+            return result;
+        auto& stats = hit.victim.getClass().getCreatureStats(hit.victim);
+        if (!stats.mBrutalClinchOpponent.ptrOrEmpty().isEmpty())
+            return result;
+
+        if (const auto ragIt = mRagdolls.find(hit.victim.mRef); ragIt != mRagdolls.end())
+        {
+            osg::Vec3f dir = hit.velocity;
+            const float speed = dir.normalize();
+            if (speed < 1e-3f)
+                dir = osg::Vec3f(0, 1, 0);
+            std::size_t part = 0;
+            if (hit.ragdollPart >= 0 && static_cast<std::size_t>(hit.ragdollPart) < ragIt->second->partCount())
+                part = static_cast<std::size_t>(hit.ragdollPart);
+            else
+            {
+                osg::Vec3f pt = hit.hitPos;
+                if (ragIt->second->findKickPart(hit.hitPos - dir * 20.f, dir, 70.f, -1.f, part, pt) < 0.f)
+                    part = 0;
+            }
+            if (stats.isDead())
+            {
+                osg::Vec3f horiz(dir.x(), dir.y(), 0.f);
+                if (horiz.normalize() < 1e-3f)
+                    horiz = osg::Vec3f(0.f, 1.f, 0.f);
+                const float massScale = std::clamp(0.45f + std::sqrt(std::max(0.25f, hit.mass)) * 0.22f, 0.55f, 1.45f);
+                const float adrScale = hit.adrenaline ? 1.35f : 1.f;
+                const float localSpeed = std::clamp(speed * 0.34f * massScale * adrScale, 90.f, 400.f);
+                const float carrySpeed = std::clamp(speed * 0.14f * massScale * adrScale, 35.f, 200.f);
+                const osg::Vec3f localDeltaV = horiz * localSpeed + osg::Vec3f(0.f, 0.f, std::clamp(localSpeed * 0.22f, 16.f, 75.f));
+                const osg::Vec3f carryDeltaV = horiz * carrySpeed + osg::Vec3f(0.f, 0.f, std::clamp(carrySpeed * 0.24f, 12.f, 45.f));
+                result.applied = ragIt->second->applyCorpseImpulse(part, hit.hitPos, localDeltaV, carryDeltaV, false);
+                result.headHit = ragIt->second->isDetachedHeadPart(part);
+                return result;
+            }
+            ragIt->second->applyKick(part, hit.velocity * std::clamp(hit.mass * .12f, .2f, .5f), hit.hitPos);
+            if (hit.attacker == MWMechanics::getPlayer())
+                MWBase::Environment::get().getWindowManager()->setEnemy(hit.victim);
+            result.applied = true;
+            result.knockedDown = true;
+            return result;
+        }
+        if (stats.isDead())
+            return result;
+
+        osg::Vec3f horiz(hit.velocity.x(), hit.velocity.y(), 0.f);
+        if (horiz.normalize() < 1e-3f && !hit.attacker.isEmpty())
+        {
+            horiz = hit.victim.getRefData().getPosition().asVec3() - hit.attacker.getRefData().getPosition().asVec3();
+            horiz.z() = 0.f;
+            if (horiz.normalize() < 1e-3f)
+                horiz = osg::Vec3f(0, 1, 0);
+        }
+        else if (horiz.length2() < 1e-3f)
+            horiz = osg::Vec3f(0, 1, 0);
+
+        const float speed = hit.velocity.length();
+        const float kinetic = hit.mass * (speed / 900.f);
+        const ESM::RefId objId = hit.item.isEmpty() ? ESM::RefId() : hit.item.getCellRef().getRefId();
+
+        result.reaction = chooseThrownReaction(hit.victim, hit.attacker, hit.hitPos, horiz, hit.mass);
+        result.headHit = result.reaction.find("head_") != std::string::npos;
+        // An ordinary throw hurts in proportion to the object's momentum; the head takes
+        // more. A bottle costs about a tenth of a townsperson's health, a warhammer a third.
+        const float damage = hit.adrenaline
+            ? std::clamp(14.f + kinetic * 9.f, 14.f, 45.f)
+            : std::clamp(6.f + kinetic * 6.f, 6.f, 30.f) * (result.headHit ? 1.75f : 1.f);
+        const float fatigueDamage = hit.adrenaline ? 40.f : (result.headHit ? 35.f : 22.f);
+        result.damage = damage;
+        result.applied = true;
+        // A head hit usually fells the victim: from 60% for light objects to 90% for heavy ones.
+        const bool headKnockdown = !hit.adrenaline && result.headHit
+            && Misc::Rng::rollProbability(MWBase::Environment::get().getWorld()->getPrng())
+                < std::clamp(.6f + hit.mass * .1f, .6f, .9f);
+
+        if (hit.adrenaline)
+        {
+            const float pushSpeed = std::clamp(440.f + std::min(hit.mass, 16.f) * 3.5f, 440.f, 496.f);
+            const osg::Vec3f push = horiz * pushSpeed + osg::Vec3f(0, 0, pushSpeed * .24f);
+            result.knockedDown = applyNpcKickImpl(
+                hit.victim, push, hit.attacker, false, true, false, false, {}, &hit.hitPos);
+            const bool previousPowered = std::exchange(stats.mBrutalKillFromPowered, true);
+            struct RestorePowered
+            {
+                bool& value;
+                bool previous;
+                ~RestorePowered() { value = previous; }
+            } restore{ stats.mBrutalKillFromPowered, previousPowered };
+            hit.victim.getClass().onHit(hit.victim, { { "health", damage }, { "fatigue", fatigueDamage } },
+                objId, hit.attacker, true, MWMechanics::DamageSourceType::Ranged);
+        }
+        else if (headKnockdown
+            && (result.knockedDown = applyNpcKickImpl(hit.victim,
+                    horiz * std::clamp(300.f + hit.mass * 10.f, 300.f, 440.f) + osg::Vec3f(0, 0, 70.f), hit.attacker,
+                    false, true, false, false, {}, &hit.hitPos)))
+        {
+            hit.victim.getClass().onHit(hit.victim, { { "health", damage }, { "fatigue", fatigueDamage } },
+                objId, hit.attacker, true, MWMechanics::DamageSourceType::Ranged);
+        }
+        else
+        {
+            hit.victim.getClass().onHit(hit.victim, { { "health", damage }, { "fatigue", fatigueDamage } },
+                objId, hit.attacker, true, MWMechanics::DamageSourceType::Ranged);
+            if (!stats.isDead())
+            {
+                const float pushSpeed = std::clamp(220.f + hit.mass * 12.f, 240.f, 440.f);
+                const osg::Vec3f push = horiz * pushSpeed + osg::Vec3f(0, 0, pushSpeed * .35f);
+                result.knockedDown = applyNpcKickImpl(
+                    hit.victim, push, hit.attacker, false, false, false, true, result.reaction, &hit.hitPos);
+            }
+        }
+        if (hit.attacker == MWMechanics::getPlayer())
+            MWBase::Environment::get().getWindowManager()->setEnemy(hit.victim);
+        return result;
+    }
+
     void PhysicsSystem::reportCollision(const btVector3& position, const btVector3& normal)
     {
         if (mDebugDrawEnabled)
@@ -1769,6 +4227,7 @@ namespace MWPhysics
         , mKineticMovement(isPlayer && (Settings::game().mKineticPlayerMovement
               || (Settings::game().mBrutalSlide && actor.getPtr().getClass().getCreatureStats(actor.getPtr()).mBrutalSlideLow))
               && !actor.getPtr().getClass().getCreatureStats(actor.getPtr()).mBrutalClinchActive)
+        , mBrutalRushing(isPlayer && actor.getPtr().getClass().getCreatureStats(actor.getPtr()).mBrutalRushing)
         , mBrutalSliding(mKineticMovement && actor.getPtr().getClass().getCreatureStats(actor.getPtr()).mBrutalSliding)
         , mBrutalSlideLow(isPlayer && actor.getPtr().getClass().getCreatureStats(actor.getPtr()).mBrutalSlideLow)
         , mBrutalSlideFrictionBlend(mBrutalSliding ? 1.f
@@ -1807,12 +4266,14 @@ namespace MWPhysics
             mMovement.z() = 0.f;
     }
 
-    ProjectileFrameData::ProjectileFrameData(Projectile& projectile)
+    ProjectileFrameData::ProjectileFrameData(
+        Projectile& projectile, std::shared_ptr<const std::vector<ProjectileShield>> shields)
         : mPosition(projectile.getPosition())
         , mMovement(projectile.velocity())
         , mCaster(projectile.getCasterCollisionObject())
         , mCollisionObject(projectile.getCollisionObject())
         , mProjectile(&projectile)
+        , mShields(std::move(shields))
     {
     }
 

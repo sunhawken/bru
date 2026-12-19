@@ -4,7 +4,9 @@
 // Adapted for OpenMW 0.51: standard dead NPCs only, atomic lifecycle and pose snapshots.
 #ifndef OPENMW_MWPHYSICS_RAGDOLL_H
 #define OPENMW_MWPHYSICS_RAGDOLL_H
+#include "../mwworld/detachedfragment.hpp"
 #include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,26 +36,34 @@ namespace MWPhysics
         enum class KickProfile { Chest, LowTrip };
         static const std::vector<std::string>& getRequiredBones();
         static BoneMotion sampleAnimationMotion(const BoneMatrices& previous, const BoneMatrices& current,
-            const osg::Vec3f& actorTranslation, float duration);
+            const osg::Vec3f& actorTranslation, float duration, BoneMotion result = {});
+        static BoneMotion sampleCreatureAnimationMotion(const CreatureRig& rig, const BoneMatrices& previous,
+            const BoneMatrices& current, const osg::Vec3f& actorTranslation, float duration, BoneMotion result = {});
+        static std::string encodeBonePose(const MWWorld::Ptr& actor, const std::vector<std::string>& boneNames,
+            const BoneMatrices& bones);
+        static bool decodeBonePose(const MWWorld::Ptr& actor, const std::vector<std::string>& boneNames,
+            std::string_view savedPose, BoneMatrices& bones);
         Ragdoll(const MWWorld::Ptr& actor, const BoneMatrices& bones, const osg::Vec3f& velocity,
             const osg::Vec3f& kick, PhysicsTaskScheduler* scheduler,
             const std::optional<osg::Vec3f>& contact = std::nullopt, const BoneMotion& motion = {},
             const ExtremityVertices& surfaceVertices = {}, const UnsupportedExtremityBones& unsupportedBones = {},
-            KickProfile kickProfile = KickProfile::Chest);
-        // A creature's body from its planned rig: no anatomical drives, cuts or equipment release.
+            KickProfile kickProfile = KickProfile::Chest, bool skipSanitize = false);
+        // A creature's body from its planned rig.
         Ragdoll(const MWWorld::Ptr& actor, const CreatureRig& rig, const BoneMatrices& bones,
             const osg::Vec3f& velocity, const osg::Vec3f& kick, PhysicsTaskScheduler* scheduler,
-            const std::optional<osg::Vec3f>& contact = std::nullopt, KickProfile kickProfile = KickProfile::Chest);
+            const std::optional<osg::Vec3f>& contact = std::nullopt, const BoneMotion& motion = {},
+            KickProfile kickProfile = KickProfile::Chest, bool skipSanitize = false, bool startAsleep = false);
         ~Ragdoll();
         // Render-only interpolation; omitted alpha uses the scheduler's coherent residual clock.
         // Physical transforms and velocities remain the exact latest completed Bullet step.
         std::vector<std::pair<std::string, osg::Matrixf>> getBonePoses(
-            std::optional<float> interpolation = std::nullopt) const;
-        std::optional<osg::Vec3f> getActorPosition(const osg::Vec3f& actorPosition);
+            std::optional<float> interpolation = std::nullopt, bool onlyChanged = false) const;
+        std::optional<osg::Vec3f> getActorPosition();
         const std::vector<std::pair<std::string, osg::Matrixf>>& getLastBonePoses() const { return mLastPoses; }
         void updatePtr(const MWWorld::Ptr& updated);
         MWWorld::Ptr getPtr() const;
         const std::vector<btRigidBody*>& getCollisionBodies() const { return mBodies; }
+        btActionInterface* getStepAction() const { return mRegistered ? mJointFriction.get() : nullptr; }
         std::size_t partCount() const { return mParts.size(); }
         float maxJointError() const;
         std::vector<osg::Vec3f> getDynamics() const;
@@ -66,22 +76,47 @@ namespace MWPhysics
         float speed() const { return mMaxSpeed; }
         float angularSpeed() const { return mMaxAngularSpeed; }
         // Zero cut velocity restores a saved severed state without relaunching.
-        bool detachHead(const osg::Vec3f& cutVelocity, const osg::Vec3f& headAngularImpulse);
+        bool detachHead(const osg::Vec3f& cutVelocity, const osg::Vec3f& headAngularImpulse, bool corpseCut = false);
         bool detachTorso(const osg::Vec3f& cutVelocity, const osg::Vec3f& upperSeparation,
-            const std::string& savedPose = {});
+            const std::string& savedPose = {}, bool corpseCut = false);
         std::string getBisectionPoseData() const;
         bool detachLimbs(unsigned mask, const osg::Vec3f& cutVelocity, const std::string& savedPose = {});
         std::string getLimbSeveringPoseData() const;
+        void sleep();
         unsigned getSeveredLimbsMask() const { return mSeveredLimbsMask; }
         bool isTorsoDetached() const { return mTorsoDetached; }
+        bool isHeadDetached() const { return mHeadDetached; }
+        bool hasDetachedFragments() const { return mHeadDetached || mTorsoDetached || mSeveredLimbsMask != 0; }
+        float minDetachedFragmentDistance(const osg::Vec3f& from) const;
+        void syncDetachedFragmentTransforms(unsigned fragment) const;
+        std::string_view classifyCorpseHitZone(std::size_t part, const osg::Vec3f& hitPoint) const;
         std::vector<osg::Vec3f> getHeadState() const;
         // Nearest unobstructed collision surface in the kick cone, using the
         // current physical pose. Returns its distance, or a negative value.
         float findKickPart(const osg::Vec3f& origin, const osg::Vec3f& forward, float reach, float minimumDot,
             std::size_t& part, osg::Vec3f& point) const;
         bool isDetachedHeadPart(std::size_t part) const;
+        unsigned fragmentIndex(std::size_t part) const;
+        static constexpr unsigned HeadFragment = 16;
+        static constexpr unsigned BisectionFragment = 32;
+        MWWorld::DetachedFragmentValues detachedFragmentDistances(const osg::Vec3f& from) const;
+        unsigned detachedFragment(const btCollisionObject* body) const;
+        std::vector<btRigidBody*> detachedBodies(unsigned fragment) const;
+        std::vector<btTypedConstraint*> detachedJoints(unsigned fragment) const;
+        std::vector<std::pair<std::string, osg::Matrixf>> detachedBonePoses(unsigned fragment) const;
+        const osg::Matrixf& getHeadBoneFromBody() const;
+        bool isCreature() const { return mCreature; }
+        void setLivingRagdoll(bool living) { mLivingRagdoll.store(living, std::memory_order_relaxed); }
+        bool isLivingRagdoll() const { return mLivingRagdoll.load(std::memory_order_relaxed); }
+        bool canGrabDetachedFragment(unsigned fragment, float* outMass = nullptr, float* outMaxExtent = nullptr) const;
         // One bounded momentum change for exactly the struck connected fragment.
         bool applyKick(std::size_t part, const osg::Vec3f& velocity, const osg::Vec3f& point);
+        bool applyCorpseImpulse(std::size_t part, const osg::Vec3f& point,
+            const osg::Vec3f& localDeltaV, const osg::Vec3f& carryDeltaV, bool isMelee);
+        bool applyCorpseImpulseAtPoint(const osg::Vec3f& point,
+            const osg::Vec3f& localDeltaV, const osg::Vec3f& carryDeltaV, bool isMelee,
+            unsigned ignoredFragmentMask = 0);
+        bool applyGroundFinisherImpulse(const osg::Vec3f& point, float strength, bool pullOut);
         int kickCount() const { return mKickCount; }
         std::map<std::string, double> getEnhancementState() const;
         bool applyImpact(std::size_t part, const osg::Vec3f& point, const osg::Vec3f& impulse,
@@ -96,13 +131,16 @@ namespace MWPhysics
         void guardSuperKickSpawn();
     private:
         struct Part;
-        static void makeBody(Part& part, const btTransform& bodyWorld, float mass, float thickness);
-        void addToWorld();
+        std::optional<std::size_t> findPartByCanonicalBone(std::string_view canonical) const;
+        bool isDescendantOf(std::size_t part, std::size_t root) const;
+        void makeBody(Part& part, const btTransform& bodyWorld, float mass, float thickness);
+        void addToWorld(bool skipSanitize = false);
         void addJointFriction();
         void recordInitialPose(const BoneMatrices& bones);
         void addJoint(size_t parentIndex, size_t childIndex, const osg::Vec3f& position,
             float swing1, float swing2, float twist);
         PhysicsTaskScheduler* mTaskScheduler;
+        std::atomic<bool> mLivingRagdoll{ false };
         std::vector<std::unique_ptr<Part>> mParts;
         std::vector<std::unique_ptr<btTypedConstraint>> mJoints;
         std::unique_ptr<btActionInterface> mJointFriction;
@@ -110,6 +148,9 @@ namespace MWPhysics
         std::vector<btTypedConstraint*> mConstraints;
         std::array<btQuaternion, 11> mBoneInBody;
         mutable std::vector<btTransform> mLastTransforms;
+        mutable std::vector<btTransform> mLastRenderedTransforms;
+        mutable std::vector<btTransform> mLastPublishedTransforms;
+        std::optional<RagdollControlConfig> mAppliedConfig;
         mutable std::vector<std::pair<std::string, osg::Matrixf>> mLastPoses;
         osg::Vec3f mActorOffset;
         osg::Vec3f mInitialRootVelocity, mInheritedVelocity, mImpulse, mContact, mCOM, mCOMVelocity, mInitialCOMVelocity;
@@ -121,6 +162,9 @@ namespace MWPhysics
         bool mHeadDetached = false;
         bool mTorsoDetached = false;
         unsigned mSeveredLimbsMask = 0;
+        std::size_t mHeadPart = 0;
+        bool mHasHeadPart = false;
+        std::vector<unsigned> mPartFragment;
         std::array<btScalar, 3> mLimbDetachErrors{};
         bool mLimbPoseRestored = false, mLimbPosePayloadRejected = false;
         btScalar mLimbPoseRestoreError = 0;
@@ -139,6 +183,9 @@ namespace MWPhysics
         UnsupportedExtremityBones mUnsupportedExtremityBones;
         bool mRegistered = false;
         bool mCreature = false;
+        float mTotalMass = 0.f; // Immutable dynamic mass; held fragments temporarily have zero inverse mass.
+        bool mHumanoidEnhancement = false;
+        bool mCreatureSelfCollision = false;
         float mKickScale = 1.f;
         bool mWaterEnabled = false;
         float mWaterHeight = 0.f;

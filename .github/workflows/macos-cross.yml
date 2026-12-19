@@ -1,0 +1,237 @@
+name: macOS ARM64 (Intel builder)
+
+# Capacity fallback: the product still targets Apple Silicon/macOS 15.
+# Universal Qt tools run on the Intel host; all product binaries target arm64.
+on:
+  workflow_dispatch:
+    inputs:
+      source-ref:
+        description: Source tag or commit to package
+        type: string
+        required: true
+        default: v0.5.0-rc2
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  Package:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      BRUTAL_PYTHON_RUNTIME: ${{ github.workspace }}/python-runtime
+      BRUTAL_QT_ROOT: ${{ github.workspace }}/Qt/6.8.3/macos
+      BRUTAL_COMPAT_LIBS: /tmp/brutal-macos-compat
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESSLEVEL: 6
+      JOBS: '3'
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.source-ref }}
+    - name: Record source revision
+      id: source
+      run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Load the cache helper from this workflow revision
+      run: |
+        curl --fail --retry 3 -L 'https://raw.githubusercontent.com/${{ github.repository }}/${{ github.workflow_sha }}/CI/brutal/macos-compiler-cache.py' -o "$RUNNER_TEMP/macos-compiler-cache.py"
+    - name: Install build tools and arm64 dependencies
+      run: |
+        set -euo pipefail
+        export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
+        command -v 7z >/dev/null 2>&1 || brew install p7zip
+        command -v ninja >/dev/null 2>&1 || brew install ninja
+        # Current Homebrew ccache builds its compiler/documentation dependency
+        # tree from source on Intel. Use the checksummed universal release.
+        curl --fail --retry 3 -L 'https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz' -o ccache.tar.gz
+        echo 'de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  ccache.tar.gz' | shasum -a 256 -c
+        mkdir -p "$RUNNER_TEMP/ccache"
+        tar -xzf ccache.tar.gz --strip-components=1 -C "$RUNNER_TEMP/ccache"
+        "$RUNNER_TEMP/ccache/ccache" --version
+        echo "$RUNNER_TEMP/ccache" >> "$GITHUB_PATH"
+        source CI/macos/deps_versions.sh
+        curl --fail --retry 3 -L "https://gitlab.com/OpenMW/openmw-deps/-/raw/main/macos/vcpkg-arm64-osx-dynamic-${VCPKG_TAG}-manifest.txt" -o manifest.txt
+        { read -r URL && read -r HASH FILE; } < manifest.txt
+        curl --fail --retry 3 -L "$URL" -o "$FILE"
+        echo "$HASH  $FILE" | shasum -a 512 -c
+        7z x -y -o/tmp/openmw-deps-pre "$FILE"
+        mv /tmp/openmw-deps-pre/*/ /tmp/openmw-deps/
+        rm -f "$FILE" manifest.txt
+    - uses: actions/cache/restore@v5
+      id: qt
+      with:
+        path: ${{ github.workspace }}/Qt
+        key: qt-6.8.3-macos-universal-minimal
+    - name: Install universal Qt
+      if: steps.qt.outputs.cache-hit != 'true'
+      run: |
+        set -euo pipefail
+        python -m pip install aqtinstall==3.3.0
+        for mirror in https://download.qt.io https://ftp.fau.de/qtproject https://mirrors.dotsrc.org/qtproject; do
+          if python -m aqt install-qt mac desktop 6.8.3 clang_64 --timeout 30 --base "$mirror" --archives qtbase qtsvg qttools qttranslations --outputdir "$PWD/Qt"; then
+            exit 0
+          fi
+        done
+        exit 1
+    - name: Save Qt before the long compiler stage
+      if: steps.qt.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ github.workspace }}/Qt
+        key: qt-6.8.3-macos-universal-minimal
+    - name: Reuse the checksummed arm64 runtime from the published RC1 release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        # Refuse reuse if any runtime input differs from that exact build.
+        for file in python.json requirements.txt package_python.py; do
+          curl --fail -L "https://raw.githubusercontent.com/incident201/brutal-morrowind/cf549f9e2ec9b21cee4eb4a546367821a340ae83/tools/dm-import/$file" -o "reference-$file"
+          cmp "tools/dm-import/$file" "reference-$file"
+        done
+        curl --fail -L 'https://raw.githubusercontent.com/incident201/brutal-morrowind/cf549f9e2ec9b21cee4eb4a546367821a340ae83/CI/macos/deps_versions.sh' -o reference-deps_versions.sh
+        cmp CI/macos/deps_versions.sh reference-deps_versions.sh
+        # Release assets survive Actions retention. Pin both the source inputs
+        # and the bytes so a replacement or incompatible runtime fails closed.
+        curl --fail --retry 3 -L 'https://github.com/incident201/brutal-morrowind/releases/download/v0.5.0-rc1/BrutalMorrowind-0.5.0-rc1-macOS-arm64.dmg' -o reference.dmg
+        echo '7a21579b3d67701d6532504537df2305f0207f936bfc476868aea746fb8b0016  reference.dmg' | shasum -a 256 -c
+        mount="$(mktemp -d)"
+        hdiutil attach reference.dmg -mountpoint "$mount" -readonly -nobrowse > /dev/null
+        trap 'hdiutil detach "$mount" > /dev/null || true' EXIT
+        ditto "$mount/BrutalMorrowind.app/Contents/Resources/dm-import/python" "$BRUTAL_PYTHON_RUNTIME"
+        test -f "$BRUTAL_PYTHON_RUNTIME/bin/python3"
+        python - "$mount/BrutalMorrowind.app/Contents/Frameworks" <<'PY'
+        import os, shutil, sys
+        from pathlib import Path
+        destination = Path(os.environ['BRUTAL_COMPAT_LIBS'])
+        destination.mkdir(parents=True, exist_ok=True)
+        for library in Path(sys.argv[1]).glob('*.dylib'):
+            target = destination / library.name
+            shutil.copy2(library.resolve(), target)
+            target.chmod(0o755)
+        PY
+    - name: Resolve arm64 Homebrew dependencies for the cross host
+      run: |
+        python - <<'PY'
+        import os, re, subprocess
+        from pathlib import Path
+        compatibility = Path(os.environ['BRUTAL_COMPAT_LIBS'])
+        dependencies = Path('/tmp/openmw-deps/installed/arm64-osx-dynamic')
+        magic = {bytes.fromhex(value) for value in ('cffaedfe', 'cefaedfe', 'cafebabe', 'bebafeca')}
+        for library in [*compatibility.iterdir(), *dependencies.rglob('*')]:
+            if not library.is_file() or library.is_symlink():
+                continue
+            with library.open('rb') as stream:
+                if stream.read(4) not in magic:
+                    continue
+            if library.parent == compatibility:
+                subprocess.run(['install_name_tool', '-id', str(library), str(library)], check=True)
+            commands = subprocess.check_output(['otool', '-arch', 'arm64', '-l', str(library)], text=True)
+            for command in re.split(r'Load command \d+', commands):
+                if not re.search(r'cmd LC_(?:LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD|LAZY_LOAD)_DYLIB\b', command):
+                    continue
+                match = re.search(r'\n\s+name (.+?) \(offset', command)
+                assert match, command
+                old = match.group(1)
+                # vcpkg's font stack refers to ARM Homebrew, which is absent
+                # on Intel. The reference DMG supplies its complete ABI set.
+                if old.startswith('/opt/homebrew/') or (library.parent == compatibility and old.startswith('@')):
+                    target = compatibility / Path(old).name
+                    assert target.is_file(), (library, old, target)
+                    subprocess.run(['install_name_tool', '-change', old, str(target), str(library)], check=True)
+                    print(library.name, old, '->', target)
+        PY
+    - uses: actions/cache/restore@v5
+      id: ccache
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ccache-macos-cross-arm64-${{ steps.source.outputs.revision }}
+        restore-keys: ccache-macos-cross-arm64-
+    - name: Restore a compiler checkpoint if the Actions cache was evicted
+      if: steps.ccache.outputs.cache-matched-key == ''
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python "$RUNNER_TEMP/macos-compiler-cache.py" restore --artifact compiler-cache-macos-cross-arm64 --directory "$CCACHE_DIR"
+    - name: Reset compiler cache statistics
+      run: python "$RUNNER_TEMP/macos-compiler-cache.py" start
+    - name: Configure cross host and build arm64 package
+      id: build-package
+      run: |
+        set -euo pipefail
+        export PATH="$BRUTAL_QT_ROOT/bin:$PATH"
+        export BRUTAL_HOST_PYTHON="$(command -v python)"
+        python - <<'PY'
+        from pathlib import Path
+        path = Path('CI/brutal/build-macos.sh')
+        source = path.read_text()
+        # The supplied interpreter is arm64; its inputs were verified above.
+        old = 'if [[ -z "${BRUTAL_PYTHON_RUNTIME:-}" ]] || ! "$PYTHON_RUNTIME/bin/python3" -c \'import numpy, PIL\' >/dev/null 2>&1; then'
+        assert old in source
+        source = source.replace(old, 'if [[ -z "${BRUTAL_PYTHON_RUNTIME:-}" ]]; then')
+        source = '\n'.join('QT_PREFIX_PATH="$BRUTAL_QT_ROOT"' if line.startswith('QT_PREFIX_PATH=') else line for line in source.splitlines()) + '\n'
+        source = source.replace('-DVCPKG_HOST_TRIPLET="$TRIPLET"', '-DVCPKG_HOST_TRIPLET=x64-osx-dynamic')
+        # The only try_run prints a Lua diagnostic; it sets no feature flags.
+        # Conservatively mark the unavailable target runtime probe unsupported.
+        source = source.replace('-DCMAKE_C_COMPILER=clang', '-DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYSTEM_PROCESSOR=arm64 -DCMAKE_OSX_ARCHITECTURES=arm64 -DQT_HOST_PATH="$BRUTAL_QT_ROOT" -DPython3_EXECUTABLE="$BRUTAL_HOST_PYTHON" -DRUN_RESULT_VAR=1 -DRUN_RESULT_VAR__TRYRUN_OUTPUT:STRING= -DCMAKE_C_COMPILER=clang')
+        path.write_text(source)
+        PY
+        bash CI/brutal/build-macos.sh "$PWD/build-macos" "$PWD/dist"
+    - name: Report compiler hits and misses
+      if: always() && steps.build-package.outcome != 'skipped'
+      run: python "$RUNNER_TEMP/macos-compiler-cache.py" report --output compiler-cache-stats.json --restored-key '${{ steps.ccache.outputs.cache-matched-key }}'
+    - name: Save compiler cache even if packaging fails
+      if: always() && steps.ccache.outcome == 'success' && steps.ccache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ccache-macos-cross-arm64-${{ steps.source.outputs.revision }}
+    - name: Preserve a compiler checkpoint outside the shared cache quota
+      if: always() && steps.build-package.outcome != 'skipped' && github.ref_name == github.event.repository.default_branch
+      uses: actions/upload-artifact@v6
+      with:
+        name: compiler-cache-macos-cross-arm64
+        path: ${{ env.CCACHE_DIR }}
+        include-hidden-files: true
+        compression-level: 0
+        retention-days: 90
+    - name: Store compiler cache statistics
+      if: always() && steps.build-package.outcome != 'skipped'
+      uses: actions/upload-artifact@v6
+      with:
+        name: macos-cross-cache-statistics
+        path: compiler-cache-stats.json
+    - name: Check signed arm64 bundle and provenance
+      env:
+        BRUTAL_EXPECTED_REVISION: ${{ steps.source.outputs.revision }}
+      run: |
+        set -euo pipefail
+        mount="$(mktemp -d)"
+        hdiutil attach dist/*.dmg -mountpoint "$mount" -readonly -nobrowse > /dev/null
+        trap 'hdiutil detach "$mount" > /dev/null || true' EXIT
+        app="$mount/BrutalMorrowind.app"
+        codesign --verify --deep --strict "$app"
+        python CI/brutal/check-macos-package.py "$app" --minimum-macos 15.0 --report package-check.json
+        python - "$app" <<'PY'
+        import os, sys
+        from pathlib import Path
+        app = Path(sys.argv[1])
+        revision = os.environ['BRUTAL_EXPECTED_REVISION'].encode()
+        binary = (app / 'Contents/MacOS/brutalmorrowind').read_bytes()
+        assert revision in binary or revision[:10] in binary
+        print('arm64 executable contains the expected source revision')
+        PY
+        echo 'Cross build: ARM binaries were inspected, not executed on this Intel host.'
+    - uses: actions/upload-artifact@v6
+      with:
+        name: brutalmorrowind-macos-${{ steps.source.outputs.revision }}
+        path: dist/*.dmg
+    - uses: actions/upload-artifact@v6
+      with:
+        name: macos-cross-check-${{ steps.source.outputs.revision }}
+        path: package-check.json

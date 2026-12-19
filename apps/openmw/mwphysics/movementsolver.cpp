@@ -9,6 +9,7 @@
 #include <components/misc/convert.hpp>
 
 #include "../mwbase/environment.hpp"
+#include "../mwmechanics/combat.hpp"
 
 #include "../mwworld/esmstore.hpp"
 
@@ -50,9 +51,21 @@ namespace MWPhysics
         public:
             explicit ContactCollectionCallback(const btCollisionObject& me, const osg::Vec3f& velocity)
                 : mVelocity(Misc::Convert::toBullet(velocity))
+                , mIgnoreDynamic(!(me.getBroadphaseHandle()->m_collisionFilterMask & CollisionType_Actor))
             {
                 m_collisionFilterGroup = me.getBroadphaseHandle()->m_collisionFilterGroup;
                 m_collisionFilterMask = me.getBroadphaseHandle()->m_collisionFilterMask & ~CollisionType_Projectile;
+            }
+
+            bool needsCollision(btBroadphaseProxy* proxy0) const override
+            {
+                // Ragdoll contact is resolved on the rigid bodies, not by
+                // ejecting the character from their articulated pose.
+                if (proxy0->m_collisionFilterGroup == CollisionType_Dynamic)
+                    return false;
+                if (mIgnoreDynamic && (proxy0->m_collisionFilterGroup & CollisionType_Dynamic) != 0)
+                    return false;
+                return ContactResultCallback::needsCollision(proxy0);
             }
 
             btScalar addSingleResult(btManifoldPoint& contact, const btCollisionObjectWrapper* colObj0Wrap,
@@ -93,6 +106,7 @@ namespace MWPhysics
 
         protected:
             btVector3 mVelocity;
+            bool mIgnoreDynamic = false;
         };
     }
 
@@ -192,6 +206,16 @@ namespace MWPhysics
             wish.z() = 0.f;
             const bool grounded = actor.mIsOnGround && !actor.mIsOnSlope;
             osg::Vec3f& moving = actor.mLocomotionVelocity;
+            if (actor.mBrutalRushing)
+            {
+                // Source adds the animation impulse to the player's velocity.
+                // Combine it before friction: decaying two channels separately
+                // would apply the stop-speed floor twice and distort a turn.
+                moving.x() += actor.mExternalVelocity.x();
+                moving.y() += actor.mExternalVelocity.y();
+                actor.mInertia.z() += actor.mExternalVelocity.z();
+                actor.mExternalVelocity = {};
+            }
             if (actor.mBrutalSliding && grounded && !actor.mInert && actor.mInertia.z() <= 0.f
                 && actor.mStuckFrames == 0)
             {
@@ -211,8 +235,10 @@ namespace MWPhysics
                 {
                     // Rising out of a slide restores standing friction continuously.
                     // Idle/crouching under a ceiling has no slide-friction blend.
-                    const float friction = PlayerKinetics::Friction
-                        + (PlayerKinetics::SlideFriction - PlayerKinetics::Friction) * actor.mBrutalSlideFrictionBlend;
+                    const float friction = actor.mBrutalRushing
+                        ? PlayerKinetics::Friction * PlayerKinetics::RushSurfaceFriction
+                        : PlayerKinetics::Friction
+                            + (PlayerKinetics::SlideFriction - PlayerKinetics::Friction) * actor.mBrutalSlideFrictionBlend;
                     // Downhill gravity has a low terminal speed on shallow grades.
                     // The ordinary stop-speed floor would artificially pin it there.
                     const float control = isSlidingDownhill(moving, slideSupportNormal)
@@ -614,7 +640,13 @@ namespace MWPhysics
         {
             const float speed = actor.mExternalVelocity.length();
             if (speed > 0.f)
-                actor.mExternalVelocity *= std::max(0.f, 1.f - 850.f * time / speed);
+            {
+                const float drop = actor.mBrutalRushing
+                    ? std::max(speed, PlayerKinetics::StopSpeed) * PlayerKinetics::Friction
+                        * PlayerKinetics::RushSurfaceFriction * time
+                    : 850.f * time;
+                actor.mExternalVelocity *= std::max(0.f, 1.f - drop / speed);
+            }
         }
         actor.mIsOnGround = isOnGround;
         actor.mIsOnSlope = isOnSlope;
@@ -645,7 +677,12 @@ namespace MWPhysics
 
         ProjectileConvexCallback resultCallback(
             projectile.mCaster, projectile.mCollisionObject, btFrom, btTo, *projectile.mProjectile);
-        resultCallback.m_collisionFilterMask = CollisionType_AnyPhysical;
+        // Include CollisionType_Dynamic so living knocked-down ragdolls (whose actor capsule mask is 0)
+        // remain hittable by magic bolts and non-physical missiles; dead ragdolls are filtered in callback.
+        int collisionMask = CollisionType_AnyPhysical | CollisionType_Dynamic;
+        if (!projectile.mProjectile->collidesWithWater())
+            collisionMask &= ~CollisionType_Water;
+        resultCallback.m_collisionFilterMask = collisionMask;
         resultCallback.m_collisionFilterGroup = CollisionType_Projectile;
 
         const btQuaternion btrot = btQuaternion::getIdentity();
@@ -655,8 +692,34 @@ namespace MWPhysics
         collisionWorld->convexSweepTest(static_cast<const btConvexShape*>(shape), btTransform(btrot, btFrom),
             btTransform(btrot, btTo), resultCallback);
 
-        projectile.mPosition
-            = Misc::Convert::toOsg(projectile.mProjectile->isActive() ? btTo : resultCallback.m_hitPointWorld);
+        if (projectile.mShields)
+        {
+            const osg::Vec3f from = Misc::Convert::toOsg(btFrom);
+            const osg::Vec3f to = Misc::Convert::toOsg(btTo);
+            float closestFraction = resultCallback.m_closestHitFraction;
+            const ProjectileShield* defender = nullptr;
+            std::optional<ProjectileShield::Contact> contact;
+            for (const auto& shield : *projectile.mShields)
+            {
+                if (!projectile.mProjectile->isValidTarget(shield.mCollider))
+                    continue;
+                if (const auto hit = shield.intersect(from, to, closestFraction))
+                {
+                    closestFraction = hit->mFraction;
+                    defender = &shield;
+                    contact = hit;
+                }
+            }
+            if (defender)
+            {
+                projectile.mProjectile->hit(defender->mActor, Misc::Convert::toBullet(contact->mPoint),
+                    Misc::Convert::toBullet(contact->mNormal), ProjectileHitType::Shield);
+                projectile.mPosition = contact->mPoint;
+                return;
+            }
+        }
+        resultCallback.applyHit();
+        projectile.mPosition = Misc::Convert::toOsg(resultCallback.hasHit() ? resultCallback.m_hitPointWorld : btTo);
     }
 
     btVector3 addMarginToDelta(btVector3 delta)
@@ -734,10 +797,27 @@ namespace MWPhysics
             if (std::abs(positionDelta.z()) > contactCallback.mMaxZ)
                 positionDelta *= contactCallback.mMaxZ / std::abs(positionDelta.z());
 
+            // The center of a large flying creature can already be above
+            // the ceiling in a low room. A smaller overlap there can mean
+            // moving the whole actor outside the cell. Keep its reference
+            // on the room side when trying each unstuck displacement.
+            const auto improves = [&](const ContactCollectionCallback& candidate) {
+                if (candidate.mDistance <= contactCallback.mDistance)
+                    return false;
+                if (!actor.mFlying || actor.mIsPlayer)
+                    return true;
+                const auto from = Misc::Convert::toBullet(actor.mPosition) + btVector3(0, 0, 1);
+                const auto to = from + Misc::Convert::toBullet(goodPosition - refPosition);
+                btCollisionWorld::ClosestRayResultCallback path(from, to);
+                path.m_collisionFilterGroup = CollisionType_Actor;
+                path.m_collisionFilterMask = CollisionType_World | CollisionType_HeightMap | CollisionType_Door;
+                collisionWorld->rayTest(from, to, path);
+                return !path.hasHit();
+            };
             auto contactCallback2 = gatherContacts(positionDelta);
             // successfully moved further out from contact (does not have to be in open space, just less inside of
             // things)
-            if (contactCallback2.mDistance > contactCallback.mDistance)
+            if (improves(contactCallback2))
                 tempPosition = goodPosition - verticalHalfExtent;
             // try again but only upwards (fixes some bad coc floors)
             else
@@ -745,14 +825,14 @@ namespace MWPhysics
                 // upwards-only offset
                 auto contactCallback3 = gatherContacts({ 0.0, 0.0, std::abs(positionDelta.z()) });
                 // success
-                if (contactCallback3.mDistance > contactCallback.mDistance)
+                if (improves(contactCallback3))
                     tempPosition = goodPosition - verticalHalfExtent;
                 else
                 // try again but fixed distance up
                 {
                     auto contactCallback4 = gatherContacts({ 0.0, 0.0, 10.0 });
                     // success
-                    if (contactCallback4.mDistance > contactCallback.mDistance)
+                    if (improves(contactCallback4))
                         tempPosition = goodPosition - verticalHalfExtent;
                 }
             }

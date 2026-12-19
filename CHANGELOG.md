@@ -1,3 +1,228 @@
+Brutal Morrowind 0.5.2
+----------------------------
+
+    Creature Ragdolls (#123, #125): Corrected quadruped shoulders and joint limits. Fixed rigid creature geometry coming apart and Bonelords staying upright after death. Reduced violent rebounds when large creatures overlap nearby scenery.
+    Group Combat: NPCs avoid starting kicks together against the player. Flanking attackers keep pressing while those in danger can dodge in different directions.
+    Two-handed Guards: Fixed stale facing during melee blocks and improved how NPCs move both hands into a parry with warhammers and battleaxes.
+    NPC Shields: During shield bashes and block attacks, NPCs can still block with the moving shield. Strikes that go around it can hit the exposed body.
+    Corpse Contacts (#123): Walking nudges NPC and creature corpses according to mass. Kicks and slides retain their strength. Overlapping bodies separate in connected groups and can settle even when wedged against a wall.
+    Performance: Reuse unchanged skinned meshes in both render buffers. Skip redundant movement of sleeping corpses and repeated joint searches and wall checks during pile separation.
+    Water (#124): Physical arrows, bolts and thrown weapons can enter and leave water. Water drag reduces impact damage and affects underwater NPC aim. Spent enchanted missiles are consumed. Clearly identified wooden props can float while metal equipment sinks.
+    Updating: Dark Messiah import recipe remains 51. Existing saves and settings carry over from 0.5.1 without reimporting. Some creature corpses may settle into a different pose on first load.
+
+Brutal Morrowind 0.5.1
+----------------------------
+
+    Bloodmoon Werewolves: Restored the native first-person werewolf skeleton, animations and camera instead of the human Dark Messiah rig. Disabled incompatible human actions in werewolf form and cleared active combat states during transformations. Eligible lethal claw hits and corpse cuts now always dismember according to the hit location, respecting dismemberment settings.
+    First-Person Objects: Large two-handed props now rise over the head during throw windup instead of folding into the chest. Improved grip reach, overhead clearance, and camera-turn continuity near obstacles.
+    Water: Fixed refraction duplicating submerged first-person legs and arms when the camera is above the surface.
+    Equipment: Fixed shields and offhand weapons briefly reappearing as empty hands return after sheathing. Carried lights remain visible when appropriate.
+    Updating: Dark Messiah import recipe remains 51. Existing recipe-51 imports work without reimporting.
+
+Brutal Morrowind 0.5.0
+----------------------------
+
+    Release Summary: Full 0.5.0 release combining all 0.5 RC1 and 0.5 RC2 features (creature ragdolls and dismemberment, living first-person player ragdolls, Dark Messiah first-person body mechanics, corpse and combined cuts, weapon/projectile prop impacts, Mercy: CAO compatibility bridge, ranged body integration, and bow/grip/recoil fixes) with final post-RC2 gameplay and stability fixes.
+    Props, Projectiles & Transitions: Unified geometry-driven prop and missile physics using actual visible mesh hulls (including rigged/morphed models), preserving natural rolling on inclines without forced slope sleep timers while settling flat-floor chatter cleanly. Held objects now release and settle accurately on the floor across cell transitions (#121) using real visual bounds for items without collision nodes, clear held physics state cleanly in World::clear() on save load, and wake under gravity if saved mid-air.
+    Combat, Ragdolls & Saves: Prevented single kicks near both corpses and props from double-hitting or spending Fatigue twice, enabled single-target spells to hit knocked-down living ragdolls, applied Brutal difficulty scaling to lethal magic compression, preserved queued throws and bow attachment bounds across menus, and kept distant ragdoll handoff motion intact.
+    Updating: Uses Dark Messiah import recipe 51 (unchanged from 0.5 RC2; updated from 50 in 0.5 RC1 and 47 in 0.4.5). Updating from 0.5 RC2 requires no reimport; updating from 0.5 RC1, 0.4.5, or earlier requires Import and play in the launcher. Saves and settings carry over. Bisection still cannot be combined with other cuts on the same body (#108).
+
+Brutal Morrowind 0.5 RC2
+----------------------------
+
+    Combat & First Person: Improved unarmed NPC pressure, guard and kick decisions; restored screen blood from incoming melee hits (#109). Kept ranged locomotion and attack cancellation responsive (#113), stabilized recoil arms and first-person menu transitions (#114, #112), corrected bow string and arrow settling (#117), and fixed slides with Morrowind animations (#118).
+    Physics & Visibility: Reduced creature ragdoll and distant actor costs (#115, #116), coordinated joint/contact solver budgets, and restricted forced settling to fragments with physical support so submerged bodies can keep moving. Detached heads and limbs now retain independent distance visibility through equipment changes and save/load (#111); saved cut poses prevent lost heads and open limb seams when restoring separated fragments.
+    Weapons & Platforms: Improved geometry-based melee handle fitting (#110), cached results and bounded fitting work on complex replacement meshes. Fixed the Windows link failure and pinned macOS runtime dependencies to a released package.
+    Updating: Prerelease for testing. Uses Dark Messiah import recipe 51 (updated from 50 in 0.5 RC1). Choose Import and play in the launcher to rebuild the import; saves and settings carry over. Bisection still cannot be combined with other cuts on the same body (#108).
+
+Brutal Morrowind 0.5 RC1
+----------------------------
+
+    Combat & Weapons: Added living first-person player ragdolls on exhaustion and NPC ledge kicks, retaining held equipment until death and blending into stand-up. Ground finishers now accept lethal charged attacks above the health threshold, including three seconds of on-strike enchantment damage (#97). Increased base Fatigue regeneration by a further 20% and added adrenaline kill bonuses (10%, or 15% for ground finishers). Added an external Lua combat AI overlay and a built-in Mercy: CAO bridge for guards, dodges, specials, and weapon recovery.
+    First-Person Body: Added Dark Messiah half-steps, eight-direction locomotion, persistent movement cycles, and independent leg/torso/camera turning (#102). Improved sword finger grips and geometry-based melee handle seating (#103), corrected unarmed arm proportions, and added a separate unarmed idle-hands toggle (#106).
+    Creature Physics & Gore: Added geometry-driven creature ragdolls with mass-scaled kicks, supported fleshy humanoid creature dismemberment (including supported Tamriel Rebuilt models), persistent creature blood decals, and natural equipment drops (#47). Added corpse cuts and combined head and limb severing with closed wound surfaces on vanilla, Better Bodies, and Robert's Bodies models, plus separate charged/light dismemberment chances (50%/30% by default, #93). Fixed depth-postprocessing particle rectangles and aligned sparks with velocity (#104).
+    Objects & Importing: Added weapon, missile, and shield-bash impacts on world objects (#101), improved wall collisions and item settling (#98, #99), and added detected Dark Messiah sound-language selection with English fallback (#100).
+    Updating: Prerelease for testing. Uses Dark Messiah import recipe 50 (updated from 47 in 0.4.5). Choose Import and play in the launcher to rebuild the import; saves and settings carry over.
+
+Brutal Morrowind 0.4.5
+----------------------------
+
+    Combat & Weapons: Added a two-pass one-handed sword/short-blade wipe animation when carrying a shield, a manual wipe keybind (default H), fading first-person sleeve blood smears, and dynamic vanilla shield-strap fitting. Prioritized sideways power attacks during diagonal movement (#89), allowed jump-canceling sprint rush attacks (#56), increased base player Fatigue regeneration (1.3x), cleared stolen ownership on disarmed NPC gear, and enabled 3-second lethal magic compression on essential and ordinary scripted NPCs while preserving MWScript health-threshold/surrender/heal/resurrect scripts (#92).
+    NPC Combat AI: Improved NPC responses to sustained melee pressure, repeated kicks, and prolonged blocking, adding counter-kicks for two-handed and spear users, wider attack/reaction variety, cleaner two-handed/spear guard interception, reliable guard-break approaches, and improved post-flee equipment recovery.
+    Gore, Audio & Visuals: Imported Dark Messiah's dismemberment chop sound (#90), replaced static dismemberment blood bursts with directional arterial spray jets and pulsing stump splashes (#62), interrupted NPC speech on death with native hurt vocalizations or silent decapitation cutoffs (configurable in settings, #91), played severed-limb melee impact sounds at the hit point (#95), and preserved the scene's fog veil on blood pools and decals (#88).
+    Physics, Props & Grabbing: Collided held/thrown/kicked items with untouched world props, prevented thin-surface phasing, and woke stacked items and props nested in bowls, baskets, and platters when supports move or disappear (#83). Fixed coarse collision boxes on open shelves, wine racks, writing desks, hutches, and colony shelves (#85), lowered and faded carried objects near walls, fixed severed-arm grips (#82, #86), enforced theft crime checks on grabbed owned items, stabilized ragdoll collisions with living actors (#84), and fixed Robert's Bodies waist bisection and corpse looting crashes (#79).
+    Platforms: Added experimental Apple Silicon macOS (.dmg) builds with bundled importer Python, Steam/CrossOver Dark Messiah detection, and per-pixel lighting by default (#77).
+    Updating: Uses Dark Messiah import recipe 47 (updated from recipe 45 in 0.4.4 and 0.4.3 for shield-arm grip seating and Dark Messiah dismemberment sounds). Choose Import and play in the launcher to rebuild the import; saves and settings carry over.
+
+Brutal Morrowind 0.4.4
+----------------------------
+
+    Hotfix: Preserve world-space bone transforms for actors hidden outside processing range and defer initial ragdoll restoration until the completed death pose is ready. Fixes missing pre-placed corpses, including Processus Vitellius (#78, related to #50).
+    Save recovery: Automatically restore severely displaced pre-placed corpses to their original content-file positions without replacing NPCs, inventory or quest state. Preserve the pending recovery through saves made before approaching the corpse; leave disposed and disabled bodies untouched.
+    Updating: Import recipe 45 is unchanged from 0.4.3. No new game or reimport is required when updating from 0.4.3.
+
+Brutal Morrowind 0.4.3
+----------------------------
+
+    Ground finishers: Use Dark Messiah's dedicated dual-dagger ground-finisher animation and camera, keep the left hand on the reversed sword hilt, and add local victim recoil on impact and blade pull-out without launching the corpse away.
+    First-person view: Correct unarmed idle arm alignment with the body and camera when looking down.
+    Kicks: Apply corpse impulses only to the struck body part and let joints carry the response. Rotate items from the actual surface contact, including sword-tip hits; preserve equipment mass, scale kicks by weight, match boot-contact timing, and settle resting items cleanly.
+    Charged attacks: Push surviving NPCs into ragdoll when the blow's impulse points over a nearby cliff, including bridge ends and ledges, without triggering on furniture or ordinary stairs.
+    Blood: Fix opaque rectangles, missing decals, and seams on severed heads, helmets, limbs, and bisected corpses; preserve post-mortem melee blood marks across save/load.
+    Object grabbing: Keep held objects when opening menus and ignore grab/throw input until gameplay resumes.
+    NPC retreat: Preserve the remaining retreat countdown across save/load. Old saves remain readable, but cannot restore a timer that was never saved.
+    Updating: Uses Dark Messiah import recipe 45 (updated from recipe 42 in 0.4.2 and 0.4.1). Choose Import and play in the launcher to rebuild the import; saves and settings carry over.
+
+Brutal Morrowind 0.4.2
+----------------------------
+
+    Adrenaline (Windows Hotfix): Grouped tuning constants and combat-tracking state in adrenaline.lua into local tables to stay well below stock LuaJIT's 60-upvalue-per-function limit, fixing adrenaline disappearing completely on Windows builds in 0.4.1 (HUD bar, fullscreen FX, charging, and finishers).
+    Updating: Uses Dark Messiah import recipe 42 (unchanged from 0.4.1—no reimport is required when updating from 0.4.1; choose Import and play if updating from 0.4.0, 0.3.4, or earlier). Saves and settings carry over.
+
+Brutal Morrowind 0.4.1
+----------------------------
+
+    Adrenaline: Full (100%) adrenaline now stays locked in combat (immune to combat decay, lull drain, and unblocked damage penalties; still drains on active healing, clinch loss, leaving combat after the grace period, or spending). Combat decay and lull timers pause during active windups, swings, blocks/parries, kicks, slides, special attacks, and clinches (capped at 20 seconds between active exchanges while below 100%), and already-reserved finishers are no longer canceled mid-windup or mid-swing. Active healing tracking moved to C++ so spells, potions, scrolls, and cast-when-used items still penalize adrenaline while Constant Effect worn regeneration, permanent abilities, and Absorb Health do not.
+    First-Person & Camera: Retargeted Dark Messiah unarmed idle hands to match Dark Messiah's relaxed stance without pitch drift, removed equip/unequip camera bob, smoothly damped arm pitch blending across controller rebuilds, prevented unarmed kick torso animations from whipping idle arms, kept the first-person camera anchored to the body when jumping in place while looking down, and fixed equipped weapons remaining invisible after grabbing or throwing objects.
+    Combat, Kicks & Finishers: Sprint rush charges now use the horizontal slash windup and block mid-rush jumping, ground finishers no longer launch prone ragdoll victims away from the blade, kicking while crouched is disallowed (with standing camera height preserved if sneak is pressed mid-kick), and kick swing/impact audio now plays reliably at normalized volumes against props, crates, doors, and solid surfaces. Living enemies now display their health bar when hit by kicks, bashes, slides, ledge falls, and thrown objects.
+    Physics, Ragdolls & Blood: Heavy and long gear (Daedric armor/weapons, polearms, staves) can now be grabbed with a clamped grip, dynamic props and ragdolls collide with floor rugs and mats, ragdoll bone poses save and restore cleanly across save/reload (without dead non-ragdoll actors blocking dynamic props), item kicks aim from the crosshair/eye (supporting apparatus, carriable lights, and visual-bounds fallback), and blood decals now project onto severed corpses and onto weapons striking red-blooded corpses.
+    Stability & Installer: Fixed a water RefractionCamera crash when secondary cameras lack a PostProcessor, and stabilized the Windows NSIS Start Menu folder name across versions.
+    Updating: Uses Dark Messiah import recipe 42 (updated from recipe 41 in 0.4.0 and recipe 38 in 0.3.4 for the updated unarmed idle animations). Choose Import and play in the launcher to rebuild the import; saves and settings carry over.
+
+Brutal Morrowind 0.4.0
+----------------------------
+
+    Melee Combat & Weapons: Added Dark Messiah first-person unarmed hands, full weapon draw animations, and reduced upward arm drift when looking up. Ordinary melee attacks and bow draws can now be canceled directly into a block, and pressing attack in midair raises the weapon to prepare a falling strike. Added a setting to swap left and right sidestep attacks. Rebalanced sliding to require a real run-up and upfront Fatigue cost (pausing regeneration while sliding), stop on the first target, and prevent point-blank knockdowns during entry. Lethal charged melee blows carry directional momentum into ragdoll and now have a configurable chance to dismember without adrenaline (30% by default, 1.5x on neck slashes, without slow motion), with an optional setting for fast-attack dismemberment.
+    Adrenaline & Sword Clinch: Reworked adrenaline around risk-reward combat with a higher base charge threshold, strike-style, combat-tempo, and danger multipliers, riposte-gated clinch and perfect shield-block bonuses with diminishing returns, faster decay out of combat and during combat lulls, reduced gain from weak critters and low-level foes, and penalties for taking unblocked hits or actively healing mid-fight. Adrenaline melee finishers hitting an active parry or shield block on a non-wounded NPC (>= 30% health) now disarm the weapon or knock the shield away with a guard break instead of killing through guard (wounded enemies are still executed through block). Added per-target and global sword clinch cooldowns, Fatigue entry requirements and cost, entry click grace, strength/skill-scaled struggle clicks, and weapon-scaled loss damage.
+    Ranged Combat & Magic: Enabled ranged adrenaline finishers (guided lethal headshots with slow motion) for crossbows, isolated crossbows to the vanilla first-person arm skeleton with stabilized camera alignment, and preserved Dark Messiah first-person kicks and slides. Compensated thrown weapon launch speeds for physical projectile gravity, and enabled arrows, bolts, and thrown weapons to collide with and stick into dead corpses and knocked-down ragdolls (loot-recoverable, with blood marks and subtle impulses, without Marksman XP or crime on corpses). Lethal magic hits within a 3-second window now transition NPCs directly into ragdoll, and Bound Dagger now equips properly in the off-hand when a short blade is held in the main hand.
+    NPC AI & Difficulty: Added Dark Messiah NPC melee dodges (without i-frames), shield bashes, kicks, varied block counters, and combo attacks. Adaptive shield-bearing NPCs read held charged strikes, absorb ordinary charged blows while holding enough Fatigue, and regenerate Fatigue steadily in combat. Replaced Morrowind's extreme +-6x difficulty scaling with an asymmetric Brutal combat curve across physical weapons, elemental shields, and actor-vs-actor offensive health-damage and absorb magic, keeping heavy-hit stagger thresholds independent of difficulty and scaling NPC combat reactivity.
+    Movement, Swimming & Stamina: Ported Dark Messiah first-person bare-handed swimming and upright water-treading body animations while keeping armed and spell stances usable in water and stabilizing the surface camera. Jumping now spends Fatigue by default in Dark Messiah stamina mode, scaled by Acrobatics and encumbrance without knocking the player out at zero Fatigue.
+    Physics, Ragdoll & Visuals: Resting corpses and severed heads/limbs now react physically to moving characters' feet, slides, melee strikes (with sound and blood decals), and thrown objects before settling back to sleep. Added Better Bodies support in dismemberment and corpse looting, closed arm cut caps, prevented ragdolls and recovering actors from phasing through walls, and ignored overhead ceilings and corridor sidewalls in weapon wall recoil. Fixed upside-down Dark Messiah first-person shields and bounded tall tower shields, restricted first-person armor hiding to pauldrons only, synchronized unarmed kick body/camera motion, and kept sprint attack impulses grounded on slopes and jumps.
+    Settings, Installer & Stability: Split Dark Messiah stamina and Adrenaline into dedicated settings subsections with simplified high-level regulators and automatic migration of legacy settings. The Windows NSIS installer now preserves the existing installation directory on upgrades and displays the Brutal Morrowind version. Fixed combat, held-attack, kick-knockout, slide, on-strike magic, shallow-water NPC ledge, and animation/render state transitions.
+    Updating: Uses Dark Messiah import recipe 41 (updated from recipe 38 in 0.3.4). Choose Import and play in the launcher to rebuild the import; saves and settings carry over.
+
+Brutal Morrowind 0.3.4
+----------------------------
+
+    Combat animations and first-person view: Fixed clinch entry desynchronization: arm movement, weapon grips and camera motion now start together, without freezing and restarting the arms.
+    Combat animations and first-person view: Restored camera motion and tracking of the opponent during the clinch struggle.
+    Combat animations and first-person view: Fixed detached shoulders and visible gaps between the arms and body during dual-dagger clinches, including at wider fields of view.
+    Combat animations and first-person view: Fixed NPCs standing up or moving during a ground finisher started just before they recover. Victims stay prone throughout the execution, and surviving victims are released if it is interrupted.
+    Combat animations and first-person view: Fixed robes and bulky cuirasses protruding into the first-person view when looking up or crouching in Dark Messiah animation mode.
+    Combat animations and first-person view: Sprint and falling attacks follow Dark Messiah's charged-attack controls. Spear and halberd sprint attacks preserve momentum.
+    Combat animations and first-person view: Fixed kicks: lethal hits immediately carry the kick's momentum into ragdoll without slow motion, and close-range archer kicks require contact.
+    Balance: Melee attacks now spend fatigue based on weapon weight and charge. Repeated quick attacks gradually cost more, especially into an active block.
+    Balance: Fatigue does not regenerate during attacks or held charges. Exhausted attacks are weaker, cannot stagger and do not drain the defender's fatigue on block.
+    Balance: Melee NPCs pursue retreating or circling targets more effectively and flank more smoothly.
+    Balance: NPC blocks cost 15% less fatigue. NPCs counter exhausted players and resist light-attack stun locks.
+    Balance: Shield users react to aimed missiles after a short delay. Spellcasters use combat magic and keep their distance.
+    Movement and magic: Hoptoad and other Jump effects add their full magical bonus to the kinetic Acrobatics jump, without a separate magic-bonus cap. Ordinary jumps retain their existing curve.
+    Movement and magic: Levitation speed respects effect strength, Speed and encumbrance. First-person legs hold an airborne pose with gentle independent sway instead of running in midair.
+    Stability: Changing animation sets, teleporting or becoming paralyzed no longer leaves the affected special attack or finisher active.
+
+    To update from **0.3.3** or **0.3.2**, replace the Linux package or run the Windows installer. This release uses import recipe **38** and reuses your existing Dark Messiah import. No reimport is required. Saves and settings carry over.
+
+Brutal Morrowind 0.3.3
+----------------------------
+
+    Fix a crash when a weapon breaks during an attack, including dual-blade sneak attacks and backstabs.
+    Smooth animation transitions keep first-person camera offsets from being applied twice when crouching or moving.
+    Sprinting with fists or another stance without a dedicated sprint clip keeps its movement animation running continuously.
+    This release uses Dark Messiah import recipe 38. Existing imports from 0.3.2 can be reused.
+
+Brutal Morrowind 0.3.2
+----------------------------
+
+    First-person two-handed sword draws and sheathes follow the right hand past the shoulder.
+    Refine first-person two-handed weapon draws, quick attack recoveries and charged windups. Spear and halberd thrusts and guard transitions use a consistent grip. Attacking during a sprint carries momentum into a single forward lunge, with the right arm extending as the left hand releases the shaft.
+    Argonian and Khajiit first-person bodies keep their own gait when sprinting and crouching. The camera lowers with the crouch, and armor stays clear of the center of the view when looking down.
+    The launcher and importer accept the parent of a single Dark Messiah installation. Extracted resources take priority over copies in VPK or GCF archives.
+    Dark Messiah import recipe 37 includes the new first-person animations. Choose Import and play to rebuild the import from the installed games.
+
+Brutal Morrowind 0.3.1
+----------------------------
+
+    Single short blades use the one-handed sword camera motion, matching their arm animations. Only two equipped daggers use the paired dagger camera.
+
+Brutal Morrowind 0.3.0
+----------------------------
+
+    NPCs enter combat and finish drawing their weapon before raising an adaptive guard. An opening projectile hit can no longer leave them fighting with a hidden weapon.
+    Switching from a two-handed weapon to a thrown weapon in the inventory restores the retained shield's left-arm pose without re-equipping the shield.
+    Thrown objects follow the player's aim at release without being deflected into the floor by the throw animation's camera tilt. Turning during the windup still changes the throw direction.
+    The game writes save format 38. Saves from earlier Brutal Morrowind versions and vanilla OpenMW 0.51 still load.
+    One option controls physical projectiles and impacts on loose objects. If either older option was off, the combined option starts off.
+    Successful melee weapon blocks and timed parries train Block, like shield and projectile blocks. With Dark Messiah stamina enabled, Block reduces defensive stamina costs and the recovery penalty while holding a guard. Skill 50 retains the previous balance, and skills 0–100 bound impact costs to 125–75% of that value.
+    Weapon clinches require raising the guard within the first 70% of the timed parry window, or 0.35 seconds by default. Timed melee weapon parries retain their 0.5-second default window and protect the defender's health and stamina.
+    Adrenaline builds from physical health actually lost after armor and weapon skill. By default a full charge requires two thirds of the target's maximum health, with a minimum of 60 damage. Both coefficients replace the hit-count setting. Overkill and automatic finishers add no extra charge.
+    Script settings refresh their scroll range after text wrapping, removing the empty area below the last option.
+    Fractional adrenaline settings display rounded values while preserving their full precision until edited.
+    Acrobatics determines jump height with Dark Messiah movement enabled. The curve supports powerful Fortify Acrobatics effects such as Icarian Flight.
+    Exceeding the carry limit switches the player to the Alt walking gait and disables running, sprinting and jumping while Dark Messiah movement is enabled.
+    Athletics reduces sprint stamina costs and speeds passive recovery with Dark Messiah stamina enabled. Passive recovery resumes when sprinting stops.
+    In contact-based melee and with physical projectiles, the player's weapon skill scales damage after armor. Damage goes from 30% at skill 0 to full damage at 50 and 120% at 100.
+    Damaging shots and throws build adrenaline. Charged attacks build more. A short bow draw deals less damage and launches a slower arrow.
+    Dark Messiah import recipe 33 includes first-person spear and halberd poses with the shaft held on the right. Quick thrusts keep both grips and vary their paths even across separate clicks. Charged thrusts draw back from the same stance. Dark Messiah's staff sweeps handle lateral attacks, and run and sprint each have their own weapon sway.
+    Staff attacks and polearm side sweeps can hit several enemies. The first target takes the full hit. Later targets take half the base damage before their own defences apply.
+    The player's first-person shadow includes the head and hands.
+    Blood sprays vary in size and shape on floors and walls. Dark puddles grow under bodies, at severed necks and limbs, and at the waist cut on both halves. Wet pools leave blood on actors' feet and tracks fade along their path.
+    Sheathing a bloody one-handed sword in first person plays the Dark Messiah wipe animation when the player is on the ground, out of combat and has a free left hand. Blood clears from the guard towards the tip as the hand passes over it.
+    Arrows and thrown weapons stay embedded when an NPC dies or the shield falls. Loot the corpse or pull a missile from the dropped shield to recover it. Taking the shield also puts any remaining missiles in your inventory.
+    A charged hit on a blocking NPC weapon has a 10% chance to disarm and stagger the NPC. The chance rises to 30% against a wounded NPC.
+    NPCs with ranged or thrown weapons can kick at close range. The kick requires 30% of maximum stamina, costs 15% of base stamina and has a ten-second cooldown.
+    Starting the next bow draw within 1.15 seconds of a shot uses a faster reload at any Marksman skill.
+    Full adrenaline guides a bow shot or a thrown weapon to the visible head nearest the crosshair within a small radius. The world slows during the last part of the flight, and the head hit is lethal.
+    Arrows and thrown weapons leave a small blood mark at the visible NPC contact. Regular hits do 200% damage to the head, 100% to the torso and 65% to the limbs.
+    Darts, throwing stars and other thrown weapons use Dark Messiah's right-hand dagger-throw animation. Import recipe 26 adds the preparation, held pose, release and recovery.
+    First person: Bows use Dark Messiah's animations: the bow is drawn and lowered, an arrow is taken from the quiver over the shoulder, nocked and pulled to full draw, and moving keeps the bow ready. The arrow stays between the fingers and the bow's rest, the bow bends with the draw, and the draw, take, release and impact sounds come from Dark Messiah. Import recipe 25 adds these animations and sounds.
+    Combat: Arrows, bolts and thrown weapons fly faster on a falling arc. One that touches a body hits it, without a skill roll, and stays in it; looting the body takes it out. Missiles stick in wood, earth and cloth, glance off or snap on stone and metal, and knock loose items aside. A raised shield stops a missile only when the missile actually strikes it; arrows stick in wooden shields and glance off metal ones. NPCs with a shield raise it against a player drawing a bow, and archers aim above distant targets.
+    AI: NPCs fighting the same target fan out around it. An NPC standing in the arc of an ally closer to the target steps sideways towards a free flank instead of queueing behind it.
+    Physics: An NPC that runs out of stamina collapses into a ragdoll instead of playing Morrowind's knockout animation, stays down until its stamina recovers, then stands up.
+    Combat: Thrown objects hurt more, in proportion to their momentum, and a hit to the head does more damage. A head hit knocks the victim down 60 to 90 percent of the time, more often with heavier objects.
+    Crime: A guard pursuing a player who is fighting with adrenaline joins the fight instead of waiting beside them, and returns to the arrest once the adrenaline fades. A player with adrenaline who is not fighting is arrested as usual.
+    Combat: A raised shield stops arrows, bolts and thrown weapons from the front. A weapon guard turns thrown weapons, and arrows and bolts only when raised within the parry window. Each blocked missile costs the blocker half a light blow's stamina.
+    Sneak behind an unaware humanoid with two short blades to ready a backstab. Attack or release a charged strike to perform it. Sneak and Short Blade scale the damage. Witnesses can report the attack. Import recipe 24 includes the paired animation, camera motion and victim sounds.
+    Combat: An NPC left without a weapon in a fight runs to the weapon nearby that its AI rates best, takes it straight into its hand with Dark Messiah's weapon pickup animation or a reach over a table, and fights on. A shield lying beside it is taken afterwards. A setting turns this off. The animations use import recipe 23.
+    Physics: Weapons released by a knocked-down NPC no longer sink through the floor when the NPC gets up, and a weapon knocked from a swinging hand flies a few metres instead of over the walls.
+    First-person two-handed swords, battle axes and warhammers release the left hand during the back-step thrust and return to the paired grip. Quick swings play at 86 percent of the previous rate. These animations use import recipe 22.
+    First-person two-handed swords, battle axes and warhammers keep the neutral charge low and prepare the left-step sweep on the right. The forward chop follows the one-handed sword motion and returns to the paired grip.
+    First-person two-handed swords, battle axes and warhammers sway less while running and are carried low in the right hand while sprinting.
+    First-person two-handed swords, battle axes and warhammers swing through a wider arc with both hands on the grip. Pressing attack in midair raises the weapon and delivers a falling strike on release or landing.
+    A lethal hit gives the player's ragdoll a small impulse in the direction of the impact. The menu opens after 2.65 seconds. The scene starts darkening at 5.55 seconds and takes another 5.4 seconds to fade to black behind the menu.
+    NPCs wait for four seconds of continuous player guard at close range before choosing a charged response. A held shield or weapon guard absorbs a charge at a cost of two ninths of base stamina. Holding guard restores stamina at one third of the normal rate.
+    Weapon blood spreads across model seams with soft edges. Dry floor and wall splatters keep their shape and colour without a visible decal rectangle.
+    The pickup animation reaches towards the prop before it lifts. A held severed head faces the player. The new animations use Dark Messiah import recipe 17.
+    Inventory: Fix repeated frame errors when opening the inventory with blood on an equipped weapon.
+    Combat: Wounded NPCs from Dark Messiah. Below 30% health an NPC stands, walks and attacks with the wounded guard's animations (Argonians and Khajiit keep their own stance and walk). Its sword parry gives way half the time and its shield block four times in five; any blow may stagger it, and a charged blow, a kick or a shield bash knocks it down three times in ten. A blow that leaves an NPC below 10% health makes it flee for up to 20 seconds. Both have their own settings.
+    Sounds: A separate Hero voice setting turns off the hero's grunts on adrenaline strikes, super kicks, throws and jumps while keeping the other Dark Messiah sounds.
+    Sounds: A female player character grunts with female voices from Dark Messiah instead of its male hero. Recipe 15 requires reimporting the Dark Messiah assets.
+    Combat: Pick up and carry small physical objects with G and drop or throw them with Use (left click), auto-holstering and restoring equipped gear with Dark Messiah first-person animations, camera motion and sounds, directional hit-location NPC staggers, and adrenaline-powered ragdoll knockdowns. Recipe 14 requires reimporting the Dark Messiah assets.
+    Combat: NPCs brace against repeated fast attacks and prefer a charged guard breaker against a prolonged player block.
+    Combat: Guard impacts drain both actors' stamina, with a greater cost for the attacker; charged blows and kicks open defence.
+    Combat: Living actors intercept NPC and creature melee attacks without redirecting damage into bystanders.
+    Combat: NPC weapon and shield guards follow the incoming aim and require contact with the equipped item.
+    Animations: Preserve both grips during two-handed NPC guards.
+    Animations: Add first-person sword-derived motion, paired grips, parries, wall recoil and clinches for claymores, battle axes and warhammers.
+    Animations: Keep two-handed clinch grips and sleeves in view with weapon-specific camera pitch and bounded shoulder and elbow motion.
+    Camera: Keep first-person movement and crouching attached to the visible body, including with a readied spell.
+    Combat: Rebalance adrenaline, add obstacle trips and configurable weapon drops, and simplify ragdoll settings.
+    Combat: The player and NPCs release held weapons, shields and lights on ordinary deaths and finishers. NPCs that survive a knockdown use the weapon-drop chance.
+    Ragdolls: On death the first-person camera follows the head's motion. The downward nod stops short of the neck, and the camera keeps clearance from the body and floor before the screen fades and the menu opens.
+    Effects: Import Dark Messiah's incoming-damage flash and separate critical-health vignette below 5 HP.
+    Release a fully charged melee attack near a downed enemy in front of you to perform a ground finisher. Its switch and default 30% health threshold are available in Brutal Morrowind settings.
+    One-handed weapons, two-handed swords, battle axes and warhammers use Dark Messiah's sword finisher with a one-handed grip. Staves, spears and halberds share the staff finisher and its grip. Reimport the Dark Messiah assets with recipe 34 for the weapon turn and camera motion.
+    Animations: Restore beast-race locomotion, improve clinches on uneven ground and import Dark Messiah camera motion.
+    Ragdolls: Fix delayed corpse cuts and impulses after looting, and support open armor contours in waist cuts.
+    Effects: Melee weapons of the player and NPCs keep the blood of living targets. It dries, washes off in water or rain, is cleaned by repair and wears away within a game day. Hits leave Dark Messiah blood splatters on nearby floors and walls; outdoors the rain washes them away. Recipe 11 requires reimporting the Dark Messiah assets.
+
+Brutal Morrowind 0.2.1
+---------------------
+
+    Linux: Programs find bundled libraries and Qt plugins when started directly or from another directory.
+    Linux: The game finds its packaged OpenSceneGraph plugins independently of the working directory.
+    Linux: Complete the XCB, Qt Wayland and standalone Python library dependencies.
+    Linux: Validate package startup on clean Fedora and Ubuntu runtimes, including X11 and Wayland windows.
+
 0.51.0
 ------
 

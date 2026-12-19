@@ -1,6 +1,8 @@
+<p align="center"><a href="README.ru.md">RU</a></p>
+
 # Brutal Morrowind
 
-Brutal Morrowind is Morrowind with the melee combat of Dark Messiah of Might and Magic: kicks,
+Brutal Morrowind is Morrowind with the combat of Dark Messiah of Might and Magic: kicks,
 directional and charged attacks, parries, sliding, adrenaline finishers, ragdolls and dismemberment,
 with Dark Messiah's own first-person animations. It is a fork of [OpenMW](https://openmw.org) 0.51.0.
 
@@ -11,8 +13,11 @@ No game files are included. Brutal Morrowind uses the games you own.
 * Morrowind.
 * Dark Messiah of Might and Magic, for its animations, sounds and effects. Without it the game runs
   with Morrowind's animations and the features that need Dark Messiah's are turned off.
-* Linux: Debian 13, Ubuntu 24.04 or a newer distribution, x86-64.
+* Linux: Debian 13, Ubuntu 24.04 with updates, Fedora 45 or a newer distribution,
+  x86-64 (glibc 2.38+, GCC 14-compatible C++ runtime and desktop OpenGL libraries).
 * Windows: Windows 10 or newer, 64-bit.
+* macOS (experimental): Apple Silicon (`arm64`), macOS 15 (Sequoia) or newer.
+  Intel Macs are not supported. macOS builds do not go through the same testing cycle as the Windows and Linux builds.
 
 ## Installation
 
@@ -22,19 +27,33 @@ Download the package for your system from the Releases page.
   `brutalmorrowind-launcher` in the unpacked folder.
 * Windows: run `BrutalMorrowind-<version>-Windows-x64.exe` and start Brutal Morrowind from the
   Start menu.
+* macOS (experimental): open the `.dmg` image, drag `BrutalMorrowind.app` to Applications, and run
+  it.
+
+On Steam Deck, add the launcher as a non-Steam game and select Steam Linux
+Runtime 4.0 as its compatibility tool. The Linux package requires a newer glibc
+than the scout, soldier and sniper containers provide. Keep the whole unpacked
+folder together; Qt and Boost are bundled.
 
 ## First run
 
 1. The launcher opens the installation wizard. Choose your Morrowind folder.
-2. Open the Dark Messiah page. The launcher finds a Steam installation of Dark Messiah by itself;
-   otherwise choose its folder. Steam VPK archives, older GCF archives (including those
-   inside `mm/`) and an already extracted `mm/` folder are supported. VPK directory
-   archives may have any name ending in `_dir.vpk`; Steam depot names are not required.
-3. Press Play. The first time, the launcher imports Dark Messiah's animations, sounds and textures
-   (about half a minute) and then starts the game.
+2. Open the Dark Messiah page. If the launcher doesn't find your Steam installation, choose
+   the game folder or the parent folder containing a single installation.
+   Steam VPK archives, older GCF archives (including those inside `mm/`) and an already
+   extracted `mm/` folder are supported. Loose resources override the same files in archives.
+   VPK directory archives may have any name ending in `_dir.vpk`.
+3. Press Play and choose **Import and play**. The launcher builds the import from your installed
+   games on first use or when the build requires a newer recipe. Allow about a minute.
+
+Run `brutalmorrowind-import --recipe` from the package directory to see its recipe number
+(`./brutalmorrowind-import` on Linux, `brutalmorrowind-import.exe` on Windows). See the
+[changelog](CHANGELOG.md) for the import changes in each release.
 
 Settings, saves and the imported data are kept apart from OpenMW's: in `~/.config/brutalmorrowind`
-and `~/.local/share/brutalmorrowind` on Linux, in `Documents\My Games\Brutal Morrowind` on Windows.
+and `~/.local/share/brutalmorrowind` on Linux, in `Documents\My Games\Brutal Morrowind` on Windows,
+and in `~/Library/Preferences/brutalmorrowind` and `~/Library/Application Support/brutalmorrowind`
+on macOS.
 
 ## FAQ
 
@@ -56,7 +75,7 @@ It runs just like the normal OpenMW engine. Dark Messiah files are only used as 
 
 You need your own installed copy of the game. Animations and resources from Dark Messiah are not included in this repository for obvious legal reasons.
 
-The mod will automatically import all the necessary resources from the game files on startup.
+The launcher imports the resources from your game files when you choose **Import and play**.
 
 ### 4. Why do you need these engine modifications? Wasn't Lua scripting enough?
 
@@ -78,11 +97,11 @@ Apart from the combat modifications, it's just OpenMW.
 
 ### 7. What about balance? Doesn't this mod just make your character OP? How does it integrate with Morrowind's RPG mechanics?
 
-This mod definitely breaks the game's balance and makes your character OP.
+Balance is actively being worked on, is not finished yet, and will keep changing in future versions.
 
-In the current alpha release, I focused mostly on importing and integrating Dark Messiah's animations and physics. Balance is something to work on in future iterations. It's not there yet.
+Right now the main focus is improving NPC combat AI so enemies behave more dynamically and react better to what the player does, rather than retuning raw HP and damage numbers for the player or NPCs. The goal isn't to turn Morrowind into a super hardcore, unforgiving game where a couple of mistakes kill you, but to make fights more varied, active, and visually engaging.
 
-If you care about natural character progression and balance, it's better to use other combat mods for now.
+In practice, that means prioritizing mechanics that punish passive playstyles (like holding block indefinitely or backpedaling) and mindless light-attack spamming, so you have a reason to use the full moveset and experiment instead of falling back to overly cautious turtle-style combat. The combat system will keep evolving with an effort to stay as flexible and customizable as possible, though if you want tightly tuned vanilla RPG progression right now, keep in mind that balance is still a work in progress.
 
 ### 8. I've never played Morrowind before and want to play it for the first time with this mod. Is that a good idea?
 
@@ -94,9 +113,8 @@ Keep that in mind.
 
 ### 9. Is the magic system also changed? Do you have any plans for magic?
 
-Currently, only melee combat has been implemented (swords, shields, daggers, and staves).
-
-Even two-handed swords still use Morrowind's original animations because there were no suitable animations for two-handed weapons in Dark Messiah.
+The combat changes cover melee weapons, bows, and thrown weapons. Two-handed swords,
+battle axes, warhammers, spears, and halberds have their own adapted first-person animations.
 
 ### 10. I only want ragdoll physics / FPV / (something else) from the mod, but I don't want the other features. Is that possible?
 
@@ -110,7 +128,12 @@ It depends. Brutal Morrowind is just regular OpenMW with some changes.
 
 So content and graphics mods that are compatible with the original OpenMW should work just fine. However, if a mod changes game physics, animations, camera, combat, or controls, there is a risk of conflicts.
 
-You'll have to check compatibility yourself.
+A few concrete examples:
+
+* **Body replacers:** There have been compatibility issues in the past with **Better Bodies** and **Robert's Bodies**, and those have been fixed. If you use a different body replacer and something doesn't work right, please open an issue describing the problem.
+* **Mercy: CAO (and similar combat AI overhauls):** Supported via a built-in engine tactical overlay and Mercy compatibility bridge (no Mercy fork or patch required). Mercy keeps driving high-level combat behavior (warnings, surrender, retreat, hiding, strafing, custom spells, attack bursts), while Brutal Morrowind preserves active shield/weapon guard with directional IK, missile blocking, reactive dodges, shield bashes, melee/bow kicks, 1H special attack animations (`AttackRight` / `AttackFast`), and dropped weapon/shield pickup during active fights.
+
+For anything else, you'll have to check compatibility yourself.
 
 ## Building from source
 
@@ -124,6 +147,8 @@ docker run --rm -v "$PWD:/src" -w /src brutal-linux bash CI/brutal/build-linux.s
 The package is written to `dist/`.
 
 Windows: the installer is built by `.github/workflows/windows.yml`.
+
+macOS (experimental): built by `.github/workflows/macos.yml` using `CI/brutal/build-macos.sh`.
 
 Any other build follows the [OpenMW build instructions](https://wiki.openmw.org/index.php?title=Development_Environment_Setup).
 The Dark Messiah importer also needs its Python runtime:
@@ -141,3 +166,10 @@ It is built on OpenMW (see `AUTHORS.md`) and uses code and libraries from the pr
 
 Morrowind is a trademark of Bethesda Softworks. Dark Messiah of Might and Magic is a trademark of
 Ubisoft. Brutal Morrowind is not affiliated with either.
+
+## Support
+
+The best way to help the project is to play, test new releases, and report bugs, regressions, mod compatibility issues, and anything else that feels off. Feedback and suggestions on balance and mechanics are also very welcome.
+
+Also, following some requests from the community, I've added an option to support the project via [Boosty](https://boosty.to/incident201/donate). Donations are entirely optional. The project will remain free and open source, with no paywalls, exclusive features or early access for supporters.
+
